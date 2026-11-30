@@ -30,7 +30,10 @@ class AdjustmentTests(unittest.TestCase):
         fixed,n,unknown=repair.repair_minutes(rows,[],[daily],[daily],'m30')
         self.assertEqual(unknown,[]);self.assertEqual(n,0);self.assertEqual(len(fixed),2)
     def test_snapshot_refuses_mixed_sources(self):
-        with patch.object(snapshot,'load_cache_bars',return_value=[bar('d1')]):
+        # 与磁盘缓存隔离：恢复的历史缓存若把该标的标为 quarantined，
+        # merge_bars 会按设计提前返回，掩盖这里要验证的来源校验。
+        with patch.object(snapshot,'load_cache_bars',return_value=[bar('d1')]), \
+             patch.object(snapshot,'load_cache_meta',return_value={}):
             with self.assertRaises(ValueError):snapshot.merge_bars('sh600641','m30',[bar('d2',source='tencent-raw')])
     def test_full_daily_replaces_old_prices(self):
         with patch.object(snapshot,'load_cache_bars',return_value=[bar('d1',30,31,32,29)]):
