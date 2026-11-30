@@ -40,6 +40,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import repair_adjustment  # 完整同源前复权历史；禁止单锚点缩放原始历史
+import market_data_policy as policy
+import tdxlday
 import futures_daily  # 新浪期货主连品种 K 线（day 全历史 + m30）
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -129,7 +131,7 @@ def symbols_from_file() -> list[str]:
         s = line.strip().lower()
         if re.fullmatch(r"(?:sh|sz|bj)\d{6}", s):
             out.append(s)
-    return sorted(set(out))
+    return sorted(set(out) | set(policy.REQUIRED_INDEXES))
 
 
 def universe_from_file() -> list[str]:
@@ -137,7 +139,7 @@ def universe_from_file() -> list[str]:
     try:
         data = json.loads(UNIVERSE_FILE.read_text(encoding="utf-8"))
         values = data.get("symbols") if isinstance(data, dict) else data
-        return sorted({s for s in values if isinstance(s, str) and re.fullmatch(r"(?:sh|sz|bj)\d{6}", s)})
+        return sorted({s for s in values if isinstance(s, str) and re.fullmatch(r"(?:sh|sz|bj)\d{6}", s)} | set(policy.REQUIRED_INDEXES))
     except (OSError, ValueError, TypeError):
         return []
 
@@ -148,6 +150,8 @@ def save_universe(symbols: list[str]) -> None:
 
 
 def fetch(symbol: str, period: str, limit: int) -> list[dict]:
+    if policy.asset_class(symbol) == "index":
+        return repair_adjustment.raw_daily(symbol) if period == "day" else repair_adjustment.request(symbol,period,fqt=0,limit=limit)
     if period == "day":
         try:return repair_adjustment.request(symbol,limit=1000)
         except Exception:pass
@@ -226,9 +230,35 @@ def save_cache(symbol: str, period: str, bars: list[dict], **extra) -> None:
     archived = quarantine or previous.get("quarantinedHistory")
     if archived:
         payload["quarantinedHistory"] = archived
-        if "adjustment" in payload:payload["adjustment"]["historyStatus"]="partial"
+        if "adjustment" in payload:payload["adjustment"]["historyStatus"]="full" if extra.get("backfilled") else "partial"
+    kind = policy.asset_class(symbol)
+    if kind == 'index' and period in ('week','month') and payload['bars'] and not payload['bars'][0].get('priceSource'):
+        day_basis = load_cache_meta(symbol,'day').get('adjustment',{})
+        payload['bars'] = [{**b,'priceSource':day_basis.get('source','unknown')+'-raw'} for b in payload['bars']]
+    exchange = next((x.get('exchange') for x in load_futures_universe() if x.get('symbol') == symbol), None) if symbol.startswith('nf_') else None
+    payload['instrument'] = policy.instrument_for(symbol, exchange)
+    if symbol.startswith('nf_'):
+        payload['adjustment'] = dict(schema=3,source='sina',mode='raw')
+        payload['volumeUnit'] = 'lots'
+        payload['timestampBasis'] = 'provider-calendar' if period.startswith('m') and period != 'month' else 'provider-trading-date'
+        payload['bars'] = [{**b,'priceSource':'sina-raw'} for b in payload['bars']]
+    elif kind == 'index':
+        sources = {b.get('priceSource') for b in payload['bars']}
+        if len(sources) != 1 or None in sources or not next(iter(sources)).endswith('-raw'):
+            raise ValueError('index requires one raw source')
+        payload['adjustment'] = dict(schema=3,source=next(iter(sources))[:-4],mode='raw')
+        if payload['adjustment']['source'] == 'tdx': payload['volumeUnit'] = 'lots'
+    else:
+        if payload.get('adjustment'): payload['adjustment']['schema'] = 3
     payload.update(extra)
-    (CACHE / f"{symbol}.{period}.json.gz").write_bytes(gzip.compress(json.dumps(payload, separators=(",", ":")).encode()))
+    if payload.get('adjustment',{}).get('source'):
+        source = payload['adjustment']['source'] + '-' + payload['adjustment']['mode']
+        payload['bars'] = [{**b,'priceSource':b.get('priceSource',source)} for b in payload['bars']]
+    policy.validate_series(f'{symbol}.{period}.json.gz',payload)
+    target = CACHE / f"{symbol}.{period}.json.gz"
+    temp = target.with_suffix(".tmp")
+    temp.write_bytes(gzip.compress(json.dumps(payload,separators=(",", ":")).encode()))
+    temp.replace(target)
 
 
 def load_cache_bars(symbol: str, period: str) -> list[dict]:
@@ -252,6 +282,20 @@ def merge_bars(symbol: str, period: str, fresh: list[dict]) -> list[dict]:
     滚动丢历史。旧文件 + 新拉取按 date 去重（新值优先），按时间排序后整体保留。"""
     if not fresh: return load_cache_bars(symbol, period)
     old = load_cache_bars(symbol, period)
+    if old and load_cache_meta(symbol,period).get('adjustment',{}).get('status') == 'quarantined':
+        QUARANTINED_HISTORY[(symbol,period)] = load_cache_meta(symbol,period)
+        return fresh
+    if old and (policy.asset_class(symbol) == 'index' or symbol.startswith('nf_')):
+        previous = {b['date']: b for b in old}
+        old_sources = {b.get('priceSource') for b in old}
+        if old_sources != {b.get('priceSource') for b in fresh} or None in old_sources:
+            raise ValueError('raw history provider changed; explicit rebuild required')
+        for b in fresh:
+            before = previous.get(b['date'])
+            if before and b['date'] != old[-1]['date'] and not repair_adjustment.matches(before,b,.011):
+                raise ValueError('raw historical OHLC changed; existing history retained')
+        previous.update({b['date']:b for b in fresh})
+        return [previous[d] for d in sorted(previous)]
     if period == "day":
         dates = {b["date"] for b in fresh}
         if not old or all(b["date"] in dates for b in old):return fresh
@@ -296,7 +340,7 @@ def is_etf_symbol(symbol: str) -> bool:
 def dayback(symbol: str) -> tuple[list[dict], bool]:
     """全历史回填：从快照已有最早日线的前一天起，用 end+count 向历史翻页，
     直到服务器返回尽头（页不足或空）。返回 (合并后全部日线, 是否触底)。"""
-    return repair_adjustment.full_daily(symbol), True
+    return (repair_adjustment.raw_daily(symbol) if policy.asset_class(symbol) == 'index' else repair_adjustment.full_daily(symbol)), True
 
 
 def derive_week_bars(day_bars: list[dict]) -> list[dict]:
@@ -317,6 +361,7 @@ def derive_week_bars(day_bars: list[dict]) -> list[dict]:
             "low": min(x["low"] for x in days),
             "volume": sum(x["volume"] for x in days),
             "amount": sum(x.get("amount", 0.0) for x in days),
+            **{k:days[-1][k] for k in ("settlement","openInterest") if k in days[-1]},
         })
     return out
 
@@ -337,6 +382,7 @@ def derive_month_bars(day_bars: list[dict]) -> list[dict]:
             "low": min(x["low"] for x in days),
             "volume": sum(x["volume"] for x in days),
             "amount": sum(x.get("amount", 0.0) for x in days),
+            **{k:days[-1][k] for k in ("settlement","openInterest") if k in days[-1]},
         })
     return out
 
@@ -360,14 +406,16 @@ def pack_snapshot(out: Path) -> str:
         missing = symbols - file_symbols
         if unknown or missing:
             raise RuntimeError(f"期货清单与K线文件不一致：清单外={sorted(unknown)[:5]}，无K线={sorted(missing)[:5]}")
-    unverified=[]
-    for n in names:
-        if re.match(r"^(sh|sz|bj)\d{6}\.", n):
-            data=json.loads(gzip.decompress((CACHE/n).read_bytes()))
-            basis=data.get("adjustment", {})
-            if basis.get("schema")!=2 or (basis.get("mode")!="qfq" and basis.get("status")!="quarantined"):unverified.append(n)
-    if unverified:
-        raise RuntimeError(f"拒绝发布未标记来源或隔离状态的快照: {len(unverified)} files, e.g. {unverified[:5]}")
+    def checked_entries():
+        for n in names:
+            if policy.SERIES_NAME.fullmatch(n):
+                data = json.loads(gzip.decompress((CACHE/n).read_bytes()))
+                policy.validate_series(n,data)
+                yield n,data
+    coverage = policy.coverage_report(checked_entries())
+    if coverage['missingRequiredIndexes']:
+        (ROOT/'snapshot-quality.json').write_text(json.dumps(coverage,ensure_ascii=False,indent=2))
+        raise RuntimeError('required index history missing; prior release retained: '+','.join(coverage['missingRequiredIndexes']))
     files = [{"name": n, "size": (CACHE / n).stat().st_size} for n in names]
     date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     daily=[];quarantined=[];partial=[]
@@ -380,6 +428,7 @@ def pack_snapshot(out: Path) -> str:
                 if d.get("quarantinedHistory"):partial.append(n)
     market_date=max((d for _,d in daily),default="")
     quality={"marketDate":market_date,"dailyFiles":len(daily),"dailyOnLatestAvailableDate":sum(d==market_date for _,d in daily),"staleDailyFiles":[n for n,d in daily if d<market_date],"quarantinedFiles":quarantined,"partialDailyHistoryFiles":partial}
+    quality["coverage"] = coverage
     (ROOT/"snapshot-quality.json").write_text(json.dumps(quality,ensure_ascii=False,indent=2))
     header = json.dumps({"date": date, "files": files, "quality":quality}, separators=(",", ":")).encode()
     with out.open("wb") as f:
@@ -405,7 +454,7 @@ def unpack_snapshot(raw: bytes) -> int:
     count = 0
     for item in files:
         name, size = item.get("name"), item.get("size")
-        if not isinstance(name, str) or not SAFE_SNAPSHOT_NAME.fullmatch(name):
+        if not isinstance(name, str) or not (SAFE_SNAPSHOT_NAME.fullmatch(name) or policy.SERIES_NAME.fullmatch(name)):
             raise RuntimeError(f"unsafe snapshot filename: {name!r}")
         if not isinstance(size, int) or size < 0 or pos + size > len(raw):
             raise RuntimeError(f"invalid snapshot file size: {name}")
@@ -506,8 +555,32 @@ def publish(snapshot: Path, repo: str, token: str, keep: int) -> None:
 
 
 
-def ingest_tdx_daily(*args, **kwargs):
-    raise RuntimeError("原始历史单锚点复权已禁用，必须完整重拉同源前复权日线")
+def ingest_tdx_daily(cache_dir: str):
+    """Restore raw index histories only. Stock qfq still requires a complete verified factor chain."""
+    directory = Path(cache_dir)
+    imported = []
+    for market in ('sh','sz','bj'):
+        wanted = {s for s in policy.REQUIRED_INDEXES if s.startswith(market)}
+        try:
+            path = directory/f'{market}lday.zip'
+            histories = tdxlday.parse_lday_zip(path,market,symbols=wanted) if path.exists() else tdxlday.fetch_index_histories(market,wanted)
+            for symbol in sorted(wanted):
+                bars = [{**b,'priceSource':'tdx-raw'} for b in histories.get(symbol,[])]
+                if not bars: continue
+                candidate = dict(symbol=symbol,tf='day',bars=bars,instrument=policy.instrument_for(symbol),adjustment=dict(schema=3,source='tdx',mode='raw'))
+                policy.validate_series(symbol+'.day.json.gz',candidate)
+                existing = load_cache_meta(symbol,'day')
+                if existing.get('bars') and bars[-1]['date'] < existing['bars'][-1]['date']:
+                    raise ValueError('TDX package is older than active history; refuse rollback')
+                # Explicit authoritative rebuild: keep replaced history recoverable.
+                if existing and existing.get('bars') != bars: QUARANTINED_HISTORY[(symbol,'day')] = existing
+                save_cache(symbol,'day',bars,backfilled=True)
+                save_cache(symbol,'week',derive_week_bars(bars))
+                save_cache(symbol,'month',derive_month_bars(bars))
+                imported.append(symbol)
+        except Exception as exc:
+            print(f'TDX {market} index baseline unavailable: {exc}; keep previous verified history',flush=True)
+    return imported
 
 
 def load_futures_universe() -> list[dict]:
@@ -616,16 +689,23 @@ def main() -> int:
         if not re.match(r"^(sh|sz|bj)\d{6}\.", path.name):
             continue
         data = json.loads(gzip.decompress(path.read_bytes()))
-        if data.get("adjustment", {}).get("schema") != 2:
+        if data.get("adjustment", {}).get("schema") not in (2,3):
             data["adjustment"] = {"schema": 2, "source": "legacy", "mode": "unknown", "status": "quarantined"}
             data["updatedAt"] = 0
             path.write_bytes(gzip.compress(json.dumps(data, separators=(",", ":")).encode()))
+    for path in CACHE.glob('nf_*.json.gz'):
+        data = json.loads(gzip.decompress(path.read_bytes()))
+        if not data.get('adjustment'):
+            data['adjustment'] = dict(schema=2,source='legacy',mode='raw',status='quarantined')
+            path.write_bytes(gzip.compress(json.dumps(data,separators=(',',':')).encode()))
     # 数据完整性策略：day/week/month/m30 全部增量合并（历史只增不减）。
     # week 由合并后的全历史日线聚合（口径统一、零请求）；month 由日线按自然月聚合，
     # 两者都随每次 day 刷新自动更新，无需单独请求。
     # m30 自愈补缺：快照本身就是进度——恢复后缺哪个文件补哪个，另外按 updatedAt
     # 最旧优先刷新配额。dayback 模式则为存量日线向上市首日翻页回填。
     # 快照文件即进度，无需游标/cache 跨运行透传。
+    if args.tdx_cache_dir and not args.skip_daily_weekly:
+        ingest_tdx_daily(args.tdx_cache_dir)
     day_jobs: list[tuple[str, str, int]] = []
     m30_jobs: list[tuple[str, str, int]] = []
     backfill_jobs: list[str] = []
@@ -635,7 +715,8 @@ def main() -> int:
         day_existing = {p.name.split(".")[0] for p in CACHE.glob("*.day.json.gz")}
         day_missing = [s for s in universe if s not in day_existing]
         day_rest = sorted((s for s in universe if s in day_existing), key=lambda s: load_cache_meta(s,"day").get("updatedAt",0))
-        day_jobs = [(s, "day", PERIODS["day"][1]) for s in day_missing + day_rest]
+        day_jobs = [(s, "day", PERIODS["day"][1]) for s in day_missing + day_rest
+                    if load_cache_meta(s,'day').get('adjustment',{}).get('source') != 'tdx' or policy.asset_class(s) != 'index']
         if day_missing:
             print(f"day first-pass: {len(day_missing)} missing pushed to front", flush=True)
     if args.backfill_days > 0 and restored:

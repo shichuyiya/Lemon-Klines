@@ -58,6 +58,14 @@ jobs:
           key: kline-progress-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             kline-progress-
+      - name: Daily TDX cache key
+        id: tdx-day
+        run: echo "day=$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+      - name: Restore same-day official index baseline
+        uses: actions/cache@v4
+        with:
+          path: .tdx-daily
+          key: tdx-daily-${{ steps.tdx-day.outputs.day }}
       - name: Test adjustment validation
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - name: Build and publish snapshot
@@ -76,7 +84,7 @@ jobs:
             # --max-hours 4：从进程启动算，到点放弃剩余任务并照常发布。
             python3 scripts/kline_snapshot.py --all-a-shares \
               --backfill-days "${{ inputs.backfill_days || '150' }}" \
-              --workers 2 --delay 0.8 --m30-refresh 200 --keep 7 --max-hours 4
+              --workers 2 --delay 0.8 --m30-refresh 200 --keep 7 --max-hours 4 --tdx-cache-dir .tdx-daily
           fi
 
       - name: Keep freshness and history coverage report
