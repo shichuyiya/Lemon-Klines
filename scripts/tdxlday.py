@@ -74,7 +74,7 @@ def download_zip(market: str, dest: Path, timeout: int = 600, retries: int = 3) 
     raise RuntimeError(f"{market}lday.zip download failed after {retries} attempts: {last}")
 
 
-def parse_lday_zip(zip_path: Path, market: str) -> dict[str, list[dict]]:
+def parse_lday_zip(zip_path: Path, market: str, symbols: set[str] | None = None) -> dict[str, list[dict]]:
     """解包 zip 内全部 .day → {symbol: [bar,...]}，bar 按日期升序，不复权。
     symbol 市场前缀取 .day 文件名自带前缀（官网包内文件名即 shXXXXXX.day）。"""
     out: dict[str, list[dict]] = {}
@@ -83,8 +83,12 @@ def parse_lday_zip(zip_path: Path, market: str) -> dict[str, list[dict]]:
             m = re.fullmatch(r"(sh|sz|bj)(\d{6})\.day", Path(name).name)
             if not m: continue
             market_real, code = m.group(1), m.group(2)
-            if not keep(code): continue
+            if market_real != market: continue
+            if symbols is not None:
+                if market_real + code not in symbols: continue
+            elif not keep(code): continue
             raw = zf.read(name)
+            if len(raw) % DAY_SIZE: raise ValueError('truncated TDX day file: '+name)
             n = len(raw) // DAY_SIZE
             if n <= 0: continue
             bars = []
@@ -145,3 +149,48 @@ def anchor_ratio(raw_bars: list[dict], qfq_bars: list[dict]) -> tuple[float, str
 def apply_anchor_qfq(raw_bars: list[dict], qfq_bars: list[dict]) -> list[dict]:
     """Deprecated: a single anchor cannot adjust multiple historical corporate actions."""
     raise ValueError("单锚点复权已禁用：请完整重拉前复权历史，或使用完整除权事件链")
+
+# Indices occupy a few KB inside a ~200MB daily ZIP. Read only its directory and
+# requested members; never download or extract the full market to repair five indices.
+def fetch_index_histories(market: str, symbols: set[str]) -> dict[str, list[dict]]:
+    import io
+    from urllib.parse import urlparse
+    url = f'{TDX_BASE}/{market}lday.zip'
+    class RangeFile(io.RawIOBase):
+        def __init__(self):
+            self.pos = 0
+            req = urllib.request.Request(url,method='HEAD',headers={'User-Agent':'Mozilla/5.0'})
+            with urllib.request.urlopen(req,timeout=30) as res:
+                self.size = int(res.headers['Content-Length'])
+                self.etag = res.headers.get('ETag')
+        def seekable(self): return True
+        def readable(self): return True
+        def tell(self): return self.pos
+        def seek(self,offset,whence=0):
+            self.pos = offset if whence == 0 else self.pos + offset if whence == 1 else self.size + offset
+            if self.pos < 0: raise ValueError('negative ZIP seek')
+            return self.pos
+        def read(self,n=-1):
+            n = min(self.size-self.pos, n if n >= 0 else self.size-self.pos)
+            if n <= 0: return b''
+            if n > 8*1024*1024: raise ValueError('index ZIP range unexpectedly large')
+            headers={'User-Agent':'Mozilla/5.0','Range':f'bytes={self.pos}-{self.pos+n-1}'}
+            if self.etag: headers['If-Match']=self.etag
+            req=urllib.request.Request(url,headers=headers)
+            with urllib.request.urlopen(req,timeout=30) as res:
+                expected=f'bytes {self.pos}-{self.pos+n-1}/{self.size}'
+                if res.status != 206 or res.headers.get('Content-Range') != expected: raise ValueError('TDX server did not honor ZIP range')
+                data=res.read(n+1)
+                if len(data) != n: raise ValueError('truncated ZIP range')
+            self.pos += n
+            return data
+    remote = RangeFile()
+    # Reuse the same binary parser and CRC verification as the full-package path.
+    selected = io.BytesIO()
+    with zipfile.ZipFile(remote) as source, zipfile.ZipFile(selected,'w',zipfile.ZIP_DEFLATED) as target:
+        for info in source.infolist():
+            symbol = Path(info.filename).stem
+            if symbol in symbols and info.filename.endswith('.day'):
+                target.writestr(symbol+'.day',source.read(info))
+    selected.seek(0)
+    return parse_lday_zip(selected,market,symbols=symbols)
