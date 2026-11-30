@@ -22,6 +22,8 @@ bar 字段: date/open/close/high/low/volume/amount
 from __future__ import annotations
 
 import re
+import json
+import math
 import time
 import urllib.error
 import urllib.request
@@ -55,17 +57,23 @@ def fetch_kline(sym: str, kind: str, retries: int = 3) -> list[dict]:
                 text = res.read().decode("utf-8", errors="replace")
             if '"__ERROR"' in text or text.rstrip().endswith("(null);"):
                 raise RuntimeError(f"sina returned error/null for {sym} {kind}")
+            match = re.search(r'\((\[.*\])\)',text,re.S)
+            if not match: raise RuntimeError('invalid futures JSONP')
+            rows = json.loads(match[1])
             bars = []
-            for m in BAR_RE.finditer(text):
-                d, o, h, l, c, v = m.groups()
-                if kind != "day":
-                    # '2026-06-30 22:00:00' → '2026-06-30 22:00'（与股票 m30 时刻格式对齐）
-                    d = d[:16]
-                bars.append({"date": d, "open": float(o), "close": float(c),
-                             "high": float(h), "low": float(l),
-                             "volume": float(v), "amount": 0.0})
+            for r in rows:
+                d = str(r['d'])
+                if kind != 'day': d = d[:16]
+                bar = dict(date=d,open=float(r['o']),high=float(r['h']),low=float(r['l']),close=float(r['c']),volume=float(r.get('v',0)),amount=0.0,priceSource='sina-raw')
+                for source,target in [('p','openInterest'),('s','settlement')]:
+                    if r.get(source) not in (None,''): bar[target] = float(r[source])
+                if not all(math.isfinite(bar[k]) for k in ('open','high','low','close','volume')) or not bar['low'] <= min(bar['open'],bar['close']) <= max(bar['open'],bar['close']) <= bar['high'] or bar['volume'] < 0:
+                    raise RuntimeError('invalid futures OHLC')
+                bars.append(bar)
+            if len({b['date'] for b in bars}) != len(bars): raise RuntimeError('duplicate futures dates')
+            bars.sort(key=lambda b:b['date'])
             return bars
-        except (urllib.error.URLError, TimeoutError, OSError, RuntimeError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             last = exc
             print(f"sina {sym} {kind} attempt {attempt}/{retries} failed: {exc}", flush=True)
             time.sleep(5 * attempt)
