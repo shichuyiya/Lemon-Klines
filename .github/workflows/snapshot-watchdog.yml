@@ -21,14 +21,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
       - name: Audit latest snapshot
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          python3 - <<'PY'
+          PYTHONPATH=scripts python3 - <<'PY'
           import json, os, re, urllib.request
-          from datetime import date, datetime, timedelta, timezone
+          from datetime import datetime, timedelta, timezone
+          from kline_snapshot import MAX_HEADER_BYTES, SNAPSHOT_ASSET, read_snapshot_header
 
           REPO = os.environ["REPO"]
           TOKEN = os.environ["GITHUB_TOKEN"]
@@ -45,7 +47,7 @@ jobs:
 
           # 1) 最新快照资产：日期应为最近一个交易日（周末顺延到周五）
           rel = get("/releases/tags/kline-snapshot")
-          assets = sorted([a for a in rel.get("assets", []) if a["name"].endswith(".ksnap")],
+          assets = sorted([a for a in rel.get("assets", []) if SNAPSHOT_ASSET.fullmatch(a["name"])],
                           key=lambda a: a["name"], reverse=True)
           if not assets:
               problems.append("Release 里没有任何 .ksnap 快照资产")
@@ -64,16 +66,21 @@ jobs:
               if stale_days > 1:
                   problems.append(f"快照过期：最新 {snap_date}，期望 {expect}（落后 {stale_days} 天）")
 
-              # 2) 快照头部：期货清单与 K 线完整性（Range 只拉头部 2MB）
+              # Fetch at most the declared header limit, and read only the prefix and header.
               req = urllib.request.Request(latest["url"], headers={**H, "Accept": "application/octet-stream",
-                                                                  "Range": "bytes=0-2097151"})
-              with urllib.request.urlopen(req, timeout=60) as res:
-                  head = res.read()
-              if head[:7] != b"LKSNAP1":
-                  problems.append("快照头部 magic 校验失败")
+                                                                  "Range": f"bytes=0-{MAX_HEADER_BYTES + 10}"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as res:
+                      header = read_snapshot_header(res)
+              except (ValueError, RuntimeError, OSError) as exc:
+                  problems.append(f"快照头部读取失败: {exc}")
               else:
-                  hlen = int.from_bytes(head[7:11], "little")
-                  header = json.loads(head[11:11 + hlen])
+                  quality = header.get("quality", {})
+                  verified_date = quality.get("marketDate")
+                  quarantined_m30 = sum(n.endswith(".m30.json.gz") for n in quality.get("quarantinedFiles", []))
+                  print(f"已验证日线交易日: {verified_date}，隔离的30分钟线: {quarantined_m30}")
+                  if verified_date and (expect - datetime.fromisoformat(verified_date).date()).days > 1:
+                      problems.append(f"已验证日线仍停留在 {verified_date}")
                   names = [f["name"] for f in header["files"]]
                   nf = [n for n in names if n.startswith("nf_")]
                   has_manifest = "_futures_universe.json" in names

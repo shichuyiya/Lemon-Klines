@@ -6,6 +6,7 @@ import argparse, concurrent.futures, gzip, json, math, os, subprocess, threading
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
+import market_data_policy as policy
 SCHEMA=2
 DEADLINE=0.0
 EM_DISABLED_UNTIL=0.0
@@ -47,6 +48,16 @@ def request(symbol,tf='day',fqt=1,limit=10000):
             time.sleep(.5*(attempt+1))
     raise RuntimeError(f'{symbol} {tf}: {error}')
 
+def tencent_history_rows(node, period, adjusted):
+    key = f'qfq{period}' if adjusted else period
+    rows = node.get(key)
+    if not isinstance(rows, list):
+        if adjusted and isinstance(node.get(period), list):
+            raise ValueError(f'Tencent returned {period} raw prices without {key}')
+        raise ValueError(f'Tencent response is missing {key}')
+    return rows
+
+
 def tencent_full(symbol, adjusted=True):
     """Single-provider full history; Tencent fallback pages overlap and must agree."""
     all_bars={};end='';oldest=None
@@ -55,7 +66,7 @@ def tencent_full(symbol, adjusted=True):
         url=f'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,,{end},640,{"qfq" if adjusted else ""}'
         response=subprocess.run(['curl','-fsSL','--retry','2','--max-time','15',url],capture_output=True,text=True,timeout=60,check=True)
         node=(json.loads(response.stdout).get('data') or {}).get(symbol) or {}
-        rows=(node.get('qfqday') or node.get('day') or []) if adjusted else node.get('day') or []
+        rows=tencent_history_rows(node,'day',adjusted)
         page=[]
         for r in rows:
             b=dict(date=r[0],open=float(r[1]),close=float(r[2]),high=float(r[3]),low=float(r[4]),volume=float(r[5]),amount=0,priceSource='tencent-qfq' if adjusted else 'tencent-raw')
@@ -158,8 +169,11 @@ def write(path,payload,backup):
     os.replace(temp,path)
 
 def repair_symbol(symbol,cache,backup):
+    if policy.asset_class(symbol) not in ('equity','fund'):
+        return {'symbol':symbol,'status':'use-asset-specific-source'}
     files=sorted(cache.glob(symbol+'.*.json.gz'));old={p.name.split('.')[1]:read(p) for p in files}
-    if old.get('day',{}).get('adjustment',{}).get('schema')==SCHEMA and not old['day'].get('quarantinedHistory') and all(v.get('adjustment',{}).get('mode')=='qfq' and v.get('adjustment',{}).get('status')!='quarantined' for v in old.values()):
+    day_basis=old.get('day',{}).get('adjustment',{})
+    if day_basis.get('schema')==SCHEMA and (day_basis.get('source')!='tencent' or day_basis.get('method')=='provider-qfq') and not old['day'].get('quarantinedHistory') and all(v.get('adjustment',{}).get('mode')=='qfq' and v.get('adjustment',{}).get('status')!='quarantined' for v in old.values()):
         return {'symbol':symbol,'status':'already-verified'}
     daily=full_daily(symbol)
     previous=(old.get('day',{}).get('quarantinedHistory') or old.get('day',{})).get('bars',[])
@@ -171,31 +185,56 @@ def repair_symbol(symbol,cache,backup):
             if len(alternate_missing)<len(missing):daily,missing=alternate,alternate_missing
         except Exception:pass
     archived=(old.get('day',{}).get('quarantinedHistory') or old.get('day')) if missing else None
-    meta=dict(schema=SCHEMA,source=daily[0].get('priceSource','eastmoney-qfq').removesuffix('-qfq'),mode='qfq',method='full-history',verifiedAt=int(time.time()*1000))
+    source=daily[0]['priceSource'].removesuffix('-qfq')
+    meta=dict(schema=SCHEMA,source=source,mode='qfq',method='provider-qfq',verifiedAt=int(time.time()*1000))
     if missing:meta['historyStatus']='partial'
     now=int(time.time()*1000)
-    result={'symbol':symbol,'dailyBars':len(daily),'missingLegacyDates':missing,'minuteFiles':[]}
+    result={'symbol':symbol,'dailyBars':len(daily),'missingLegacyDates':missing,'minuteFiles':[],'changed':False}
     # Stage all minute repairs before replacing any symbol file.
     stages={tf:(daily if tf=='day' else aggregate(daily,tf),meta) for tf in ['day','week','month']}
     minute_tfs=[tf for tf in old if tf in KLT and tf.startswith('m') and tf!='month']
     try:raw=raw_daily(symbol) if minute_tfs else []
     except Exception:raw=[]
     for tf in minute_tfs:
+        existing=old[tf]
+        basis=existing.get('adjustment',{})
+        if basis.get('mode')=='qfq' and basis.get('status')!='quarantined':
+            continue
         try:
             try:fresh=request(symbol,tf)
             except Exception:fresh=[]
-            tick=.001 if symbol.startswith('sh5') or symbol.startswith(('sz15','sz16','sz18')) else .01
-            bars,fixed,unknown=repair_minutes(old[tf]['bars'],fresh,daily,raw,tf,tick)
-            # Keep unverified files quarantined as a whole; no unnoticed history loss.
-            if unknown:
-                stages[tf]=(old[tf]['bars'],dict(schema=SCHEMA,source='legacy',mode='unknown',status='quarantined',unverifiedDates=unknown))
-            else:stages[tf]=(bars,{**meta,'method':'daily-validated-minute-sessions'})
+            fixed=0
+            if fresh and (not existing['bars'] or fresh[-1]['date'] >= existing['bars'][-1]['date']):
+                # The Eastmoney minute response has its own basis, independent of the day provider.
+                bars,unknown=fresh,[]
+                minute_basis=dict(schema=SCHEMA,source='eastmoney',mode='qfq',method='provider-qfq',verifiedAt=now)
+            elif raw and all(b.get('priceSource')==source+'-raw' for b in [*raw,*existing['bars']]):
+                tick=.001 if policy.asset_class(symbol)=='fund' else .01
+                bars,fixed,unknown=repair_minutes(existing['bars'],[],daily,raw,tf,tick)
+                minute_basis=dict(schema=SCHEMA,source=source,mode='qfq',method='daily-validated-minute-sessions',verifiedAt=now)
+            else:
+                bars,unknown=[],sorted({b['date'][:10] for b in existing['bars']})
+                minute_basis={}
+            if unknown or not bars:
+                stages[tf]=(existing['bars'],dict(schema=SCHEMA,source='legacy',mode='unknown',status='quarantined',unverifiedDates=unknown))
+            else:
+                if {b['date'] for b in existing['bars']}.difference(b['date'] for b in bars):
+                    minute_basis['historyStatus']='partial'
+                stages[tf]=(bars,minute_basis)
             result['minuteFiles'].append({'period':tf,'transformedSessions':fixed,'unverifiedDates':unknown,'bars':len(bars)})
         except Exception as e:
             stages[tf]=(old[tf]['bars'],dict(schema=SCHEMA,source='legacy',mode='unknown',status='quarantined',reason=str(e)))
             result['minuteFiles'].append({'period':tf,'error':str(e)})
     for tf,(bars,basis) in stages.items():
-        write(cache/f'{symbol}.{tf}.json.gz',dict(symbol=symbol,tf=tf,bars=[{**b,'priceSource':basis['source']+'-qfq'} for b in bars] if basis.get('mode')=='qfq' else bars,updatedAt=now if basis.get('mode')=='qfq' else 0,adjustment=basis,quarantinedHistory=archived if tf in ('day','week','month') else None,backfilled=basis.get('mode')=='qfq' and not missing),backup)
+        prior=archived if tf in ('day','week','month') else old[tf] if basis.get('historyStatus')=='partial' and basis.get('mode')=='qfq' else old[tf].get('quarantinedHistory')
+        payload=dict(symbol=symbol,tf=tf,bars=[{**b,'priceSource':basis['source']+'-qfq'} for b in bars] if basis.get('mode')=='qfq' else bars,updatedAt=now if basis.get('mode')=='qfq' else 0,adjustment=basis,quarantinedHistory=prior,backfilled=basis.get('mode')=='qfq' and basis.get('historyStatus')!='partial')
+        existing=old.get(tf,{})
+        previous_basis=existing.get('adjustment',{})
+        if basis.get('mode')=='qfq' and (existing.get('bars')!=payload['bars'] or
+                previous_basis.get('status')=='quarantined' or previous_basis.get('source')!=basis.get('source') or
+                (tf=='day' and previous_basis.get('method')!=basis.get('method'))):
+            result['changed']=True
+        write(cache/f'{symbol}.{tf}.json.gz',payload,backup)
     return result
 
 def main():

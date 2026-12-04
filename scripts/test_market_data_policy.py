@@ -1,4 +1,5 @@
 import copy,gzip,io,json,struct,tempfile,unittest,zipfile
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 import market_data_policy as policy
@@ -9,6 +10,115 @@ def series(symbol='sh000688',date='2024-02-05',low=635.74):
     return dict(symbol=symbol,tf='day',adjustment=dict(schema=3,source='tdx',mode='raw' if kind not in ('equity','fund') else 'qfq'),instrument=policy.instrument_for(symbol,'SHFE' if symbol.startswith('nf_') else None),bars=[dict(date=date,open=675,high=687.62,low=low,close=676.79,volume=100,amount=1000)])
 
 class PolicyTests(unittest.TestCase):
+    def test_snapshot_header_reads_past_old_watchdog_limit(self):
+        quality = {"marketDate":"2026-12-03","padding":"x" * (2 * 1024 * 1024)}
+        header = json.dumps({"quality":quality,"files":[]}).encode()
+        raw = snapshot.SNAPSHOT_MAGIC + struct.pack("<I",len(header)) + header
+        self.assertEqual(snapshot.read_snapshot_header(io.BytesIO(raw))["quality"],quality)
+        with self.assertRaisesRegex(RuntimeError,"truncated snapshot header"):
+            snapshot.read_snapshot_header(io.BytesIO(raw[:-1]))
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/"release.ksnap"
+            path.write_bytes(raw)
+            with self.assertRaisesRegex(RuntimeError,"No validated"):
+                snapshot.ensure_publish_ready(path,0,snapshot.date(2026,12,3))
+            with self.assertRaisesRegex(RuntimeError,"expected 2026-12-04"):
+                snapshot.ensure_publish_ready(path,1,snapshot.date(2026,12,4))
+            snapshot.ensure_publish_ready(path,1,snapshot.date(2026,12,3))
+
+    def test_restore_keeps_verified_recovery_and_checks_before_writing(self):
+        name = "sh000688.day.json.gz"
+        clean = series()
+        clean["updatedAt"] = 100
+        bad = dict(clean, adjustment={"schema":2,"source":"legacy","mode":"unknown","status":"quarantined"}, updatedAt=200)
+        body = gzip.compress(json.dumps(bad).encode())
+        def pack(names):
+            header = json.dumps({"files":[{"name":n,"size":len(body)} for n in names]}).encode()
+            return snapshot.SNAPSHOT_MAGIC + struct.pack("<I",len(header)) + header + body * len(names)
+        with tempfile.TemporaryDirectory() as d, patch.object(snapshot,"CACHE",Path(d)):
+            target = Path(d)/name
+            original = gzip.compress(json.dumps(clean).encode())
+            target.write_bytes(original)
+            self.assertEqual(snapshot.unpack_snapshot(pack([name])),1)
+            self.assertEqual(target.read_bytes(),original)
+            for invalid in (pack([name,name]), pack([name]) + b"x"):
+                with self.assertRaises(RuntimeError):
+                    snapshot.unpack_snapshot(invalid)
+                self.assertEqual(target.read_bytes(),original)
+
+    def test_tencent_raw_daily_cannot_establish_qfq_basis(self):
+        symbol = 'sz000938'
+        rows = [['2026-12-02', '10', '11', '12', '9', '100']]
+        response = {'data': {symbol: {'day': rows}}}
+        with patch.object(snapshot,'http_json',return_value=response):
+            with self.assertRaisesRegex(ValueError,'raw prices without qfqday'):
+                snapshot.fetch_tencent_adjusted(symbol,'day',640)
+        repair = snapshot.repair_adjustment
+        with patch.object(repair.subprocess,'run',return_value=SimpleNamespace(stdout=json.dumps(response))):
+            with self.assertRaisesRegex(ValueError,'raw prices without qfqday'):
+                repair.tencent_full(symbol)
+        response['data'][symbol]['qfqday'] = rows
+        with patch.object(snapshot,'http_json',return_value=response):
+            self.assertEqual(snapshot.fetch_tencent_adjusted(symbol,'day',640)[0]['priceSource'],'tencent-qfq')
+
+    def test_m30_does_not_use_old_unverified_tencent_daily_label(self):
+        symbol = 'sz000938'
+        raw = ['202612021000',10,11,12,9,100]
+        response = {'data': {symbol: {'m30': [raw]}}}
+        old_day = {'bars':[{'date':'2026-12-02'}], 'adjustment':{'source':'tencent','mode':'qfq'}}
+        with patch.object(snapshot,'REQUEST_DELAY',0), patch.object(snapshot.time,'sleep'), \
+             patch.object(snapshot.repair_adjustment,'request',side_effect=ConnectionError), \
+             patch.object(snapshot,'load_cache_meta',return_value=old_day), \
+             patch.object(snapshot,'http_json',return_value=response), \
+             patch.object(snapshot,'fetch_tencent_adjusted',side_effect=ValueError('no qfqday')) as reference:
+            with self.assertRaisesRegex(ValueError,'no qfqday'):
+                snapshot.fetch(symbol,'m30',482)
+            reference.assert_called_once_with(symbol,'day',snapshot.PERIODS['day'][1])
+
+    def test_repair_keeps_direct_minute_provider_independent_of_daily_provider(self):
+        symbol = 'sz000938'
+        daily = [dict(date='2026-12-02',open=10,close=11,high=12,low=9,volume=100,priceSource='tencent-qfq')]
+        old_minutes = [dict(daily[0],date='2026-12-01 15:00',priceSource='tencent-raw')]
+        fresh_minutes = [dict(daily[0],date='2026-12-02 15:00',priceSource='eastmoney-qfq')]
+        quarantine = {'bars':old_minutes,'adjustment':{'schema':2,'source':'tencent','mode':'raw','status':'quarantined'}}
+        repair = snapshot.repair_adjustment
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)
+            backup = path/'backup'
+            backup.mkdir()
+            m30 = path/f'{symbol}.m30.json.gz'
+            m30.write_bytes(gzip.compress(json.dumps(quarantine).encode()))
+            with patch.object(repair,'full_daily',return_value=daily), \
+                 patch.object(repair,'raw_daily',return_value=[]), \
+                 patch.object(repair,'request',return_value=fresh_minutes):
+                repair.repair_symbol(symbol,path,backup)
+            repaired = repair.read(m30)
+        self.assertEqual(repaired['adjustment']['source'],'eastmoney')
+        self.assertEqual(repaired['adjustment']['historyStatus'],'partial')
+        self.assertEqual(repaired['bars'],fresh_minutes)
+        self.assertEqual(repaired['quarantinedHistory'],quarantine)
+
+    def test_tencent_minutes_only_use_contiguous_completed_qfq_sessions(self):
+        days = ["2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"]
+        raw = [
+            dict(date=f"{day} {time}",open=10,close=11,high=11.5,low=9.5,priceSource="tencent-raw")
+            for day in days for time in snapshot.M30_CLOSES
+        ]
+        raw.pop()  # Last session is still in progress.
+        daily = [
+            dict(date=day,open=10,close=11,high=12,low=9,priceSource="tencent-qfq")
+            for day in days
+        ]
+        daily[0].update(open=5,close=6,high=7,low=4)
+        verified = snapshot.verify_tencent_m30(raw,daily)
+        self.assertEqual(len(verified),16)
+        self.assertEqual(verified[0]["date"],"2026-12-01 10:00")
+        self.assertEqual(verified[-1]["date"],"2026-12-02 15:00")
+        self.assertTrue(all(b["priceSource"] == "tencent-qfq" for b in verified))
+        self.assertEqual(raw[8]["priceSource"],"tencent-raw")
+        self.assertEqual(snapshot.verify_tencent_m30(raw[:8],daily),[])
+        self.assertEqual(len(snapshot.verify_tencent_m30(raw[:10] + raw[11:],daily)),8)
+
     def test_assets_do_not_confuse_exchange_or_contract_type(self):
         self.assertEqual(policy.asset_class('sh000688'),'index')
         self.assertEqual(policy.asset_class('sz000688'),'equity')

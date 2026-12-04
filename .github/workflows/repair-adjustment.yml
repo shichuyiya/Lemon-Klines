@@ -21,20 +21,15 @@ jobs:
             kline-progress-
       - name: Test adjustment validation
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
-      - name: Restore and preserve original snapshot
+      - name: Restore latest canonical snapshot
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mkdir -p original
-          gh release download kline-snapshot --repo "$GITHUB_REPOSITORY" --pattern 'kline-snapshot-*.ksnap' --dir original
-          python3 - <<'PY'
-          import sys
-          from pathlib import Path
-          sys.path.insert(0,'scripts')
-          import kline_snapshot as s
-          latest=max(Path('original').glob('*.ksnap'),key=lambda p:p.name)
-          print('Restoring',latest)
-          s.unpack_snapshot(latest.read_bytes())
+          PYTHONPATH=scripts python3 - <<'PY'
+          import os
+          from kline_snapshot import restore_latest_snapshot
+          if not restore_latest_snapshot(os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_TOKEN']):
+              raise RuntimeError('No existing snapshot to repair')
           PY
       - name: Rebuild and validate every equity and ETF history
         run: |
@@ -51,37 +46,22 @@ jobs:
               with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
                   f.write(f"Processed {len(rows)} symbols; failed {len(errors)}. See adjustment-audit artifact for full evidence.\n")
           PY
-      - name: Classify remaining histories without blocking fresh data
-        run: |
-          python3 - <<'PY'
-          import gzip,json,re
-          from pathlib import Path
-          failures=[]
-          for p in Path('.kline-cache').glob('*.json.gz'):
-              if not re.match(r'^(sh|sz|bj)\d{6}\.',p.name): continue
-              d=json.loads(gzip.decompress(p.read_bytes()));a=d.get('adjustment',{})
-              if a.get('schema')!=2 or a.get('mode')!='qfq' or a.get('status')=='quarantined':
-                  failures.append(p.name)
-                  d['adjustment']={'schema':2,'source':'legacy','mode':'unknown','status':'quarantined'}
-                  d['updatedAt']=0
-                  p.write_bytes(gzip.compress(json.dumps(d,separators=(',',':')).encode()))
-          Path('unverified-files.json').write_text(json.dumps(failures,indent=2))
-          print(f'{len(failures)} histories isolated; verified updates will still publish')
-          PY
-      - name: Pack repaired snapshot
-        run: |
-          python3 - <<'PY'
-          import sys
-          from pathlib import Path
-          from datetime import datetime,timezone
-          sys.path.insert(0,'scripts')
-          import kline_snapshot as s
-          print(s.pack_snapshot(Path('kline-snapshot-'+datetime.now(timezone.utc).strftime('%Y%m%d')+'.ksnap')))
-          PY
-      - name: Publish repaired snapshot
+      - name: Validate and publish repaired snapshot
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload kline-snapshot kline-snapshot-*.ksnap --repo "$GITHUB_REPOSITORY" --clobber
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PYTHONPATH=scripts python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          from kline_snapshot import pack_snapshot, publish
+          report = Path('repair-report.json')
+          rows = json.loads(report.read_text()) if report.exists() else []
+          if not any(r.get('changed') for r in rows):
+              raise RuntimeError('No verified history repaired; prior Release retained')
+          snapshot = Path('kline-snapshot.ksnap')
+          print(pack_snapshot(snapshot))
+          publish(snapshot, os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_TOKEN'], 7)
+          PY
       - name: Keep audit and recoverable source data
         if: always()
         uses: actions/upload-artifact@v4
@@ -89,9 +69,7 @@ jobs:
           name: adjustment-audit-${{ github.run_id }}
           path: |
             repair-report.json
-            unverified-files.json
             snapshot-quality.json
-            original/*.ksnap
           retention-days: 30
 
       - name: Save completed progress even if publication fails
