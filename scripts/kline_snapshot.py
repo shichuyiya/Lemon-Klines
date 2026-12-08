@@ -83,8 +83,9 @@ def http_json(url: str, retries: int = REQUEST_RETRIES) -> dict:
     global COOLDOWN_UNTIL
     last: Exception | None = None
     parsed = urllib.parse.urlsplit(url)
+    hosts = tuple(sorted(QQ_HOSTS, key=lambda host: host != parsed.hostname))
     for attempt in range(retries):
-        host = QQ_HOSTS[attempt % len(QQ_HOSTS)]
+        host = hosts[attempt % len(hosts)]
         request_url = urllib.parse.urlunsplit((parsed.scheme, host, parsed.path, parsed.query, parsed.fragment))
         try:
             curl = subprocess.run([
@@ -163,12 +164,14 @@ def fetch(symbol: str, period: str, limit: int) -> list[dict]:
     time.sleep(max(0.0, REQUEST_DELAY) + random.random() * 0.2)
     if period != "m30":
         return fetch_tencent_adjusted(symbol, period, limit)
-    try:
-        return repair_adjustment.request(symbol, "m30", limit=limit)
-    except Exception:
-        pass
-    # Leave start/end empty to request the provider's full available window.
-    url = f"https://web.ifzq.gtimg.cn/appstock/app/kline/mkline?param={symbol},m30,,,{limit}"
+    active = load_cache_meta(symbol, "m30").get("adjustment", {})
+    if (active.get("source"), active.get("mode"), active.get("status")) != ("tencent", "qfq", None):
+        try:
+            return repair_adjustment.request(symbol, "m30", limit=limit)
+        except Exception:
+            pass
+    # The bare Tencent host serves mkline; the web host is preferred for qfq daily history.
+    url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={symbol},m30,,,{limit}"
     data = http_json(url).get("data")
     node = (data.get(symbol) or {}) if isinstance(data, dict) else {}
     rows = node.get("m30") or []
@@ -185,10 +188,14 @@ def fetch(symbol: str, period: str, limit: int) -> list[dict]:
         raise ValueError("Tencent returned no m30 prices")
     daily = load_cache_meta(symbol, "day")
     basis = daily.get("adjustment", {})
-    if trusted_tencent_daily(basis) and daily.get("bars"):
-        reference = daily["bars"]
-    else:
-        reference = fetch_tencent_adjusted(symbol, "day", PERIODS["day"][1])
+    reference = daily.get("bars", []) if trusted_tencent_daily(basis) else []
+    last_closed = max((bar["date"][:10] for bar in out if bar["date"].endswith(" 15:00")), default="")
+    if not reference or reference[-1]["date"] < last_closed:
+        try:
+            reference = fetch_tencent_adjusted(symbol, "day", PERIODS["day"][1])
+        except Exception:
+            if not reference:
+                raise
     verified = verify_tencent_m30(out, reference)
     if not verified:
         raise ValueError("No contiguous Tencent m30 sessions agree with qfq daily prices")
@@ -572,7 +579,8 @@ def unpack_snapshot(raw: bytes) -> int:
                     previous_bars = existing["bars"]
                     old_verified = bool(previous_bars) and basis.get("status") != "quarantined"
                     new_unverified = incoming_basis.get("status") == "quarantined" or incoming_basis.get("schema") not in (2, 3)
-                    if old_verified and (new_unverified or (
+                    newer_minutes = period == "m30" and old_verified and previous_bars[-1]["date"] > new["bars"][-1]["date"]
+                    if old_verified and (new_unverified or newer_minutes or (
                         existing.get("updatedAt", 0) >= new.get("updatedAt", 0)
                         and previous_bars[-1]["date"] >= new["bars"][-1]["date"]
                     )):
@@ -764,6 +772,26 @@ def ingest_futures(deadline: float) -> tuple[int, int]:
     return ok, failed
 
 
+
+def schedule_m30(universe: list[str], watched: set[str], quota: int, attempts: dict) -> list[str]:
+    """Refresh watched charts every run; share the remaining quota across recovery and upkeep."""
+    watched_jobs = [symbol for symbol in universe if symbol in watched]
+    if quota <= 0:
+        return watched_jobs
+    repair, healthy = [], []
+    for symbol in universe:
+        if symbol in watched:
+            continue
+        meta = load_cache_meta(symbol, "m30")
+        basis = meta.get("adjustment", {})
+        verified = bool(meta.get("bars")) and basis.get("status") != "quarantined" and basis.get("mode") in ("raw", "qfq")
+        target = healthy if verified else repair
+        target.append((attempts.get(symbol, 0), meta.get("updatedAt", 0), symbol))
+    repair.sort()
+    healthy.sort()
+    repair_quota = min(len(repair), quota - min(len(healthy), max(1, quota // 4)))
+    return watched_jobs + [r[2] for r in repair[:repair_quota] + healthy[:quota - repair_quota]]
+
 universe_set: set[str] = set()  # ingest_tdx_daily 引用，main() 里赋值
 
 
@@ -861,6 +889,11 @@ def main() -> int:
         etf_pending = len([1 for k, _ in scored if k[0] == "0"])
         print(f"day backfill: {len(backfill_jobs)} stocks (ETF 优先 {min(etf_pending, len(backfill_jobs))} 只), "
               f"pending total {len(scored)}", flush=True)
+    attempt_path = CACHE / "_m30-refresh-attempts.json"
+    try:
+        minute_attempts = json.loads(attempt_path.read_text())
+    except (OSError, ValueError):
+        minute_attempts = {}
     if args.all_m30:
         start = args.batch_index * args.batch_size
         m30_batch = universe[start:start + args.batch_size]
@@ -868,32 +901,19 @@ def main() -> int:
             raise RuntimeError(f"batch-index {args.batch_index} 超出范围（共 {len(universe)} 只股票）")
         print(f"m30 batch {args.batch_index}: {start}-{start + len(m30_batch) - 1} / {len(universe)}", flush=True)
         m30_jobs = [(s, "m30", PERIODS["m30"][1]) for s in m30_batch]
-    elif restored:
-        m30_existing = {p.name.split(".")[0] for p in CACHE.glob("*.m30.json.gz")}
-        m30_missing = [s for s in universe if s not in m30_existing]
-        stale: list[str] = []
-        if args.m30_refresh > 0 and len(m30_missing) < len(universe):
-            aged = []
-            for sym in universe:
-                if sym not in m30_existing:
-                    continue
-                meta = load_cache_meta(sym, "m30")
-                usable = bool(meta.get("bars")) and meta.get("adjustment", {}).get("status") != "quarantined"
-                aged.append((usable, sym not in watched_set, meta.get("updatedAt", 0), sym))
-            aged.sort()
-            stale = [s for _, _, _, s in aged[:args.m30_refresh]]
-        priority = sorted(m30_missing + stale, key=lambda s: s not in watched_set)
-        m30_jobs = [(s, "m30", PERIODS["m30"][1]) for s in priority]
-        print(f"m30 self-heal: {len(m30_missing)} missing + {len(stale)} refresh / {len(universe)} universe", flush=True)
     else:
-        m30_jobs = [(s, "m30", PERIODS["m30"][1]) for s in watched]
-    # Reserve some collection slots for minutes even if daily work reaches the deadline.
-    jobs = []
+        candidates = schedule_m30(universe, watched_set, args.m30_refresh if restored else 0, minute_attempts)
+        m30_jobs = [(s, "m30", PERIODS["m30"][1]) for s in candidates]
+        print(f"m30 scheduled {len(candidates)} symbols including watched series", flush=True)
+    # Directly refresh the watched minute series, then interleave the wider pool.
+    watched_minutes = [job for job in m30_jobs if job[0] in watched_set]
+    background_minutes = [job for job in m30_jobs if job[0] not in watched_set]
+    jobs = watched_minutes.copy()
     for i, job in enumerate(day_jobs, 1):
         jobs.append(job)
-        if i % 20 == 0 and i // 20 <= len(m30_jobs):
-            jobs.append(m30_jobs[i // 20 - 1])
-    jobs += m30_jobs[len(day_jobs) // 20:] + [(s, "backfill", 0) for s in backfill_jobs]
+        if i % 20 == 0 and i // 20 <= len(background_minutes):
+            jobs.append(background_minutes[i // 20 - 1])
+    jobs += background_minutes[len(day_jobs) // 20:] + [(s, "backfill", 0) for s in backfill_jobs]
     if not jobs: raise RuntimeError("没有待执行任务")
     workers = max(1, min(args.workers, 4))
     # 死线守卫：从进程启动时刻起算（PROCESS_STARTED，模块加载即起表），
@@ -919,6 +939,8 @@ def main() -> int:
             if time.monotonic() > deadline:
                 aborted = len(futures) - i + 1
                 break
+            if k == "m30":
+                minute_attempts[s] = int(time.time())
             try:
                 bars, complete = fut.result()
             except Exception as exc:
@@ -955,6 +977,10 @@ def main() -> int:
             for f in futures:
                 f.cancel()
             print(f"deadline reached; aborted {aborted}/{len(futures)} remaining requests (will catch up next run)", flush=True)
+    CACHE.mkdir(parents=True, exist_ok=True)
+    attempt_temp = attempt_path.with_suffix(".tmp")
+    attempt_temp.write_text(json.dumps(minute_attempts, separators=(",", ":")))
+    attempt_temp.replace(attempt_path)
     if failures:
         print(f"completed with {len(failures)}/{len(jobs)} failed requests", file=sys.stderr)
     if not args.skip_daily_weekly and time.monotonic() < deadline:

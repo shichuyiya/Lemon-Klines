@@ -28,6 +28,11 @@ on:
         required: false
         default: '150'
         type: string
+      watchlist_m30_only:
+        description: '仅更新快照内重点标的的 30 分钟线'
+        type: boolean
+        required: false
+        default: false
       require_market_date:
         description: '发布要求的最低已校验日线交易日期（YYYY-MM-DD；留空不限）'
         required: false
@@ -78,6 +83,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SNAPSHOT_REPO: ${{ github.repository }}
           SNAPSHOT_ALL_M30: ${{ inputs.all_m30 }}
+          SNAPSHOT_WATCHLIST_M30: ${{ inputs.watchlist_m30_only }}
           SNAPSHOT_BATCH_INDEX: ${{ inputs.batch_index || '0' }}
           SNAPSHOT_BATCH_SIZE: ${{ inputs.batch_size || '100' }}
           SNAPSHOT_BACKFILL_DAYS: ${{ inputs.backfill_days || '150' }}
@@ -88,7 +94,9 @@ jobs:
           if [[ -n "$SNAPSHOT_MARKET_DATE" ]]; then
             shared+=(--require-market-date "$SNAPSHOT_MARKET_DATE")
           fi
-          if [[ "$SNAPSHOT_ALL_M30" == true ]]; then
+          if [[ "$SNAPSHOT_WATCHLIST_M30" == true ]]; then
+            python3 scripts/kline_snapshot.py --skip-daily-weekly --m30-refresh 0 "${shared[@]}"
+          elif [[ "$SNAPSHOT_ALL_M30" == true ]]; then
             python3 scripts/kline_snapshot.py --all-a-shares --all-m30 \
               --batch-index "$SNAPSHOT_BATCH_INDEX" --batch-size "$SNAPSHOT_BATCH_SIZE" \
               --skip-daily-weekly "${shared[@]}"

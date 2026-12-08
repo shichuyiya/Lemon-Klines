@@ -61,6 +61,32 @@ class PolicyTests(unittest.TestCase):
         with patch.object(snapshot,'http_json',return_value=response):
             self.assertEqual(snapshot.fetch_tencent_adjusted(symbol,'day',640)[0]['priceSource'],'tencent-qfq')
 
+    def test_m30_schedule_refreshes_watched_series_and_rotates_repair_attempts(self):
+        symbols = ["sz000001", "sz000002", "sz000003", "sz000938", "sz300059"]
+        good = {"bars": [{"date": "2026-12-03 15:00"}], "adjustment": {"source": "tencent", "mode": "qfq"}}
+        with patch.object(snapshot, "load_cache_meta", side_effect=lambda symbol, tf: good if symbol in {"sz000003", "sz000938", "sz300059"} else {}):
+            scheduled = snapshot.schedule_m30(symbols, {"sz000938", "sz300059"}, 2, {"sz000001": 10})
+        self.assertEqual(scheduled, ["sz000938", "sz300059", "sz000002", "sz000003"])
+
+    def test_m30_rechecks_stale_adjusted_daily_reference_before_verifying(self):
+        symbol = "sz000938"
+        raw = [["20261208"+time.replace(":",""),10,11,12,9,100] for time in snapshot.M30_CLOSES]
+        response = {"data": {symbol: {"m30": raw}}}
+        basis = {"schema":3,"source":"tencent","mode":"qfq","method":"provider-qfq"}
+        datum = {"date":"2026-12-08","open":10,"high":12,"low":9,"close":11,"priceSource":"tencent-qfq"}
+        stale = {"adjustment":basis, "bars":[dict(datum,date="2026-12-03")]}
+        with (
+            patch.object(snapshot, "load_cache_meta", return_value=stale),
+            patch.object(snapshot, "http_json", return_value=response) as feed,
+            patch.object(snapshot, "fetch_tencent_adjusted", return_value=[datum]) as refresh,
+            patch.object(snapshot.time, "sleep"),
+        ):
+            result = snapshot.fetch(symbol,"m30",482)
+        self.assertEqual(result[-1]["date"],"2026-12-08 15:00")
+        self.assertEqual(result[-1]["priceSource"],"tencent-qfq")
+        self.assertTrue(feed.call_args[0][0].startswith("https://ifzq.gtimg.cn/"))
+        refresh.assert_called_once_with(symbol,"day",snapshot.PERIODS["day"][1])
+
     def test_m30_does_not_use_old_unverified_tencent_daily_label(self):
         symbol = 'sz000938'
         raw = ['202612021000',10,11,12,9,100]
