@@ -34,6 +34,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from functools import lru_cache
+from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -114,10 +116,10 @@ def http_json(url: str, retries: int = REQUEST_RETRIES) -> dict:
                         return json.loads(res.read().decode("utf-8"))
                 except (TimeoutError, urllib.error.URLError, json.JSONDecodeError) as fallback_exc:
                     last = fallback_exc
-            # HTTP 4xx / 空响应 = 命中限流窗口：广播全局冷却，所有 worker 同步暂停，
-            # 避免各自继续撞墙放大损失（requests-level 退避对付不了分钟级封禁窗口）。
-            with COOLDOWN_LOCK:
-                COOLDOWN_UNTIL = max(COOLDOWN_UNTIL, time.monotonic() + 30.0)
+            output = (getattr(exc, "stdout", None) or "").rstrip()
+            if output.endswith("\n429"):
+                with COOLDOWN_LOCK:
+                    COOLDOWN_UNTIL = max(COOLDOWN_UNTIL, time.monotonic() + 30.0)
         if attempt + 1 < retries:
             time.sleep(min(30, 2 ** attempt) + random.random())
     raise RuntimeError(f"tencent request failed after {retries} retries: {last}")
@@ -149,7 +151,7 @@ def save_universe(symbols: list[str]) -> None:
     (CACHE / "_universe.json").write_text(json.dumps(symbols, separators=(",", ":")), encoding="utf-8")
 
 
-def fetch(symbol: str, period: str, limit: int) -> list[dict]:
+def fetch_primary(symbol: str, period: str, limit: int) -> list[dict]:
     if policy.asset_class(symbol) == "index":
         return repair_adjustment.raw_daily(symbol) if period == "day" else repair_adjustment.request(symbol,period,fqt=0,limit=limit)
     if period == "day":
@@ -210,6 +212,95 @@ def fetch(symbol: str, period: str, limit: int) -> list[dict]:
         raise ValueError("No contiguous Tencent m30 sessions agree with qfq daily prices")
     return verified
 
+
+
+def fetch(symbol: str, period: str, limit: int) -> list[dict]:
+    if policy.asset_class(symbol) != "fund" or period not in ("day", "m30"):
+        return fetch_primary(symbol, period, limit)
+    existing = load_cache_meta(symbol, period)
+    if existing.get("adjustment", {}).get("source") == "sina":
+        try:
+            return fetch_sina_fund(symbol, period, limit)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return fetch_primary(symbol, period, limit)
+    try:
+        bars = fetch_primary(symbol, period, limit)
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+        return fetch_sina_fund(symbol, period, limit)
+    prior = existing.get("bars", [])
+    if prior and (bars[-1]["date"] < prior[-1]["date"] or (
+        period == "m30" and bars[0]["priceSource"] != prior[0].get("priceSource")
+        and not {bar["date"] for bar in prior} <= {bar["date"] for bar in bars}
+    )):
+        try:
+            fallback = fetch_sina_fund(symbol, period, limit)
+            if fallback[-1]["date"] >= bars[-1]["date"]:
+                return fallback
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+            pass
+    return bars
+
+
+def sina_response(url: str) -> str:
+    completed = subprocess.run(
+        ["curl", "-fsSL", "--connect-timeout", "6", "--max-time", "12",
+         "-A", UA, "-e", "https://finance.sina.com.cn/", url],
+        capture_output=True, text=True, timeout=15, check=True,
+    )
+    return completed.stdout
+
+
+@lru_cache(maxsize=256)
+def sina_fund_identity_since(symbol: str) -> str:
+    text = sina_response(f"https://finance.sina.com.cn/realstock/company/{symbol}/qfq.js")
+    name = f"var {symbol}qfq="
+    if not text.startswith(name):
+        raise ValueError("Sina did not return this fund's qfq factors")
+    payload, _ = json.JSONDecoder().raw_decode(text[len(name):].lstrip())
+    entries = payload.get("data")
+    if not isinstance(entries, list) or not entries or payload.get("total") != len(entries):
+        raise ValueError("missing Sina fund qfq factors")
+    stages = {}
+    for row in entries:
+        d = date.fromisoformat(row["d"]).isoformat()
+        if d in stages:
+            raise ValueError("duplicate Sina factor date")
+        stages[d] = tuple(float(row[k]) for k in ("f", "s", "u"))
+    boundary = ""
+    for d in sorted(stages):
+        unchanged = stages[d] == (1, 1, 0)
+        if not unchanged:
+            boundary = ""
+        elif not boundary:
+            boundary = d
+    if not boundary:
+        raise ValueError("Sina fund has no verified untransformed qfq suffix")
+    return boundary
+
+
+def fetch_sina_fund(symbol: str, period: str, limit: int) -> list[dict]:
+    since = sina_fund_identity_since(symbol)
+    scale = {"day": 240, "m30": 30}[period]
+    params = urllib.parse.urlencode({"symbol": symbol, "scale": scale, "ma": "no", "datalen": min(limit, 1023)})
+    text = sina_response("https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_b=/CN_MarketDataService.getKLineData?" + params)
+    match = re.search(r"\bvar _b\s*=\s*\(", text)
+    if not match:
+        raise ValueError("Sina fund K-line response is missing")
+    data, _ = json.JSONDecoder().raw_decode(text[match.end():].lstrip())
+    now = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M")
+    bars = []
+    for row in data:
+        t = row["day"][:10 if period == "day" else 16]
+        if t[:10] < since or (period == "m30" and (t > now or t[11:] not in M30_CLOSES)):
+            continue
+        bars.append(dict(date=t, open=float(row["open"]), high=float(row["high"]), low=float(row["low"]),
+                         close=float(row["close"]), volume=float(row["volume"]), amount=float(row.get("amount", 0)),
+                         priceSource="sina-qfq"))
+    if not bars or not all(policy.valid_bar(bar) for bar in bars):
+        raise ValueError("no usable ETF prices within the verified unchanged adjustment window")
+    policy.validate_series(f"{symbol}.{period}.json.gz",
+                           {"bars": bars, "adjustment": {"schema": 2, "source": "sina", "mode": "qfq"}})
+    return bars
 
 def fetch_tencent_adjusted(symbol: str, period: str, limit: int) -> list[dict]:
     url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},{period},,,{limit},qfq"
@@ -425,6 +516,10 @@ def merge_bars(symbol: str, period: str, fresh: list[dict]) -> list[dict]:
         old_source = {b.get("priceSource") for b in old}
         overlaps = [b for b in fresh if b["date"] in previous and b["date"] != old[-1]["date"]]
         old_meta = load_cache_meta(symbol,period)
+        if (policy.asset_class(symbol) == "fund" and source != old_source
+                and fresh[-1]["date"] == old[-1]["date"]
+                and repair_adjustment.matches(old[-1], fresh[-1], .00051)):
+            raise ValueError("same fund date and prices; keep the longer daily history")
         can_merge = source != {"tencent-qfq"} or trusted_tencent_daily(old_meta.get("adjustment", {}))
         if can_merge and source == old_source and None not in source and len(source)==1 and overlaps and all(repair_adjustment.matches(previous[b["date"]], b, .0011) for b in overlaps):
             previous.update({b["date"]: b for b in fresh})
@@ -438,6 +533,12 @@ def merge_bars(symbol: str, period: str, fresh: list[dict]) -> list[dict]:
     old_source = {b.get("priceSource") for b in old}
     new_source = {b.get("priceSource") for b in fresh}
     if old_source != new_source or None in old_source or len(old_source) != 1:
+        if (period == "m30" and policy.asset_class(symbol) == "fund"
+                and new_source in ({"sina-qfq"}, {"tencent-qfq"}, {"eastmoney-qfq"})
+                and fresh[-1]["date"] > old[-1]["date"]
+                and all(bar["date"] in fresh_dates for bar in old)):
+            QUARANTINED_HISTORY[(symbol, period)] = load_cache_meta(symbol, period)
+            return fresh
         raise ValueError("分钟历史来源或复权口径未验证，保留隔离文件，禁止混合拼接")
     if all(b["date"] in fresh_dates for b in old):return fresh
     by_date = {b["date"]: b for b in old}
@@ -512,6 +613,30 @@ def derive_month_bars(day_bars: list[dict]) -> list[dict]:
     return out
 
 
+
+MARKET_TZ = ZoneInfo("Asia/Shanghai")
+DAILY_SETTLED_AFTER = "15:12"
+
+
+def closed_day_for_series(data: dict, today: str) -> str:
+    bars = data.get("bars") or []
+    if not bars:
+        return ""
+    latest = bars[-1]["date"]
+    fetched = data.get("collectedAt", data.get("updatedAt", 0))
+    if latest == today and fetched:
+        captured = datetime.fromtimestamp(fetched / 1000, MARKET_TZ).strftime("%Y-%m-%d %H:%M")
+        if captured >= f"{today} {DAILY_SETTLED_AFTER}":
+            return today
+    return next((bar["date"] for bar in reversed(bars) if bar["date"] < today), "")
+
+
+def closed_daily_coverage(sessions: dict[str, str], universe: set[str]) -> dict:
+    market_day = max(sessions.values(), default="")
+    eligible = universe | sessions.keys()
+    done = {name for name, day in sessions.items() if day and day == market_day}
+    return {"tradeDate": market_day, "ready": len(done), "expected": len(eligible)}
+
 def pack_snapshot(out: Path) -> str:
     names = sorted(p.name for p in CACHE.iterdir() if p.name.endswith(".json.gz") or p.name in ("_universe.json", "_futures_universe.json"))
     if not names: raise RuntimeError("no cache files produced")
@@ -542,20 +667,31 @@ def pack_snapshot(out: Path) -> str:
         (ROOT/'snapshot-quality.json').write_text(json.dumps(coverage,ensure_ascii=False,indent=2))
         raise RuntimeError('required index history missing; prior release retained: '+','.join(coverage['missingRequiredIndexes']))
     files = [{"name": n, "size": (CACHE / n).stat().st_size} for n in names]
-    date = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    daily=[];quarantined=[];partial=[]
+    generated = datetime.now(MARKET_TZ).strftime("%Y-%m-%d")
+    daily, quarantined, partial = [], [], []
+    closed_sessions = {}
     for n in names:
-        if re.match(r"^(sh|sz|bj)\d{6}\.",n):
-            d=json.loads(gzip.decompress((CACHE/n).read_bytes()));a=d.get("adjustment",{})
-            if a.get("status")=="quarantined":quarantined.append(n)
-            if n.endswith(".day.json.gz") and d.get("bars") and a.get("mode")=="qfq":
-                daily.append((n,d["bars"][-1]["date"]))
-                if d.get("quarantinedHistory"):partial.append(n)
-    market_date=max((d for _,d in daily),default="")
-    quality={"marketDate":market_date,"dailyFiles":len(daily),"dailyOnLatestAvailableDate":sum(d==market_date for _,d in daily),"staleDailyFiles":[n for n,d in daily if d<market_date],"quarantinedFiles":quarantined,"partialDailyHistoryFiles":partial}
+        if re.match(r"^(sh|sz|bj)\d{6}\.", n):
+            d = json.loads(gzip.decompress((CACHE / n).read_bytes()))
+            basis = d.get("adjustment", {})
+            if basis.get("status") == "quarantined":
+                quarantined.append(n)
+                continue
+            if n.endswith(".day.json.gz") and d.get("bars") and basis.get("mode") == "qfq":
+                daily.append((n, d["bars"][-1]["date"]))
+                closed_sessions[n.split(".")[0]] = closed_day_for_series(d, generated)
+                if d.get("quarantinedHistory"):
+                    partial.append(n)
+    market_date = max((d for _, d in daily), default="")
+    universe = {s for s in universe_from_file() if policy.asset_class(s) in ("equity", "fund")}
+    quality = {"marketDate": market_date, "dailyFiles": len(daily),
+               "dailyOnLatestAvailableDate": sum(d == market_date for _, d in daily),
+               "staleDailyFiles": [n for n, d in daily if d < market_date],
+               "closedDaily": closed_daily_coverage(closed_sessions, universe),
+               "quarantinedFiles": quarantined, "partialDailyHistoryFiles": partial}
     quality["coverage"] = coverage
     (ROOT/"snapshot-quality.json").write_text(json.dumps(quality,ensure_ascii=False,indent=2))
-    header = json.dumps({"date": date, "files": files, "quality":quality}, separators=(",", ":")).encode()
+    header = json.dumps({"date": generated, "files": files, "quality":quality}, separators=(",", ":")).encode()
     with out.open("wb") as f:
         f.write(SNAPSHOT_MAGIC + struct.pack("<I", len(header)) + header)
         for item in files: f.write((CACHE / item["name"]).read_bytes())
@@ -624,8 +760,8 @@ def unpack_snapshot(raw: bytes) -> int:
                     previous_bars = existing["bars"]
                     old_verified = bool(previous_bars) and basis.get("status") != "quarantined"
                     new_unverified = incoming_basis.get("status") == "quarantined" or incoming_basis.get("schema") not in (2, 3)
-                    newer_minutes = period == "m30" and old_verified and previous_bars[-1]["date"] > new["bars"][-1]["date"]
-                    if old_verified and (new_unverified or newer_minutes or (
+                    newer_series = period in ("day", "m30") and old_verified and previous_bars[-1]["date"] > new["bars"][-1]["date"]
+                    if old_verified and (new_unverified or newer_series or (
                         existing.get("updatedAt", 0) >= new.get("updatedAt", 0)
                         and previous_bars[-1]["date"] >= new["bars"][-1]["date"]
                     )):
@@ -681,12 +817,14 @@ def restore_latest_snapshot(repo: str, token: str) -> int:
     return count
 
 
-def ensure_publish_ready(snapshot: Path, changed_series: int, required_trade_date: date | None) -> None:
+def ensure_publish_ready(snapshot: Path, changed_series: int, required_trade_date: date | None,
+                         require_closed: bool = False) -> None:
     if not changed_series:
         raise RuntimeError("No validated stock or index series improved; prior Release retained")
     if required_trade_date:
         with snapshot.open("rb") as stream:
-            market_date = read_snapshot_header(stream).get("quality", {}).get("marketDate")
+            quality = read_snapshot_header(stream).get("quality", {})
+        market_date = quality.get("closedDaily", {}).get("tradeDate") if require_closed else quality.get("marketDate")
         if not market_date or date.fromisoformat(market_date) < required_trade_date:
             raise RuntimeError(f"Latest verified daily data is {market_date}; expected {required_trade_date}; prior Release retained")
 
@@ -860,6 +998,8 @@ def main() -> int:
                     help="进程级死线（小时，从进程启动算起）：到点放弃剩余任务并照常发布快照")
     ap.add_argument("--tdx-cache-dir", type=str, default="",
                     help="tdx 官网日线包缓存目录（Actions cache 复用，免每班重下）")
+    ap.add_argument("--require-closed-market-date", action="store_true",
+                    help="Validate the requested trading date against settled daily bars")
     args = ap.parse_args()
     global REQUEST_DELAY
     REQUEST_DELAY = max(0.0, args.delay)
@@ -869,14 +1009,17 @@ def main() -> int:
     restored = 0
     if token and repo: restored = restore_latest_snapshot(repo, token)
     watched = symbols_from_file()
-    watched_set = set(watched)
+    funds = {symbol for symbol in universe_from_file() if policy.asset_class(symbol) == "fund"}
+    funds.update(path.name.split(".")[0] for path in CACHE.glob("*.m30.json.gz")
+                 if policy.SERIES_NAME.fullmatch(path.name) and policy.asset_class(path.name.split(".")[0]) == "fund")
+    watched_set = set(watched) | funds
     if args.all_a_shares or args.all_m30:
         universe = universe_from_file()
         if not universe:
             raise RuntimeError("scripts/universe.json 缺失或为空——本地运行 .verify/pull-universe.cjs 生成后提交")
         save_universe(universe)
     else:
-        universe = watched
+        universe = sorted(watched_set)
     if not universe: raise RuntimeError("no symbols; add symbols to scripts/symbols.txt or use --all-a-shares")
     universe_set.clear()
     universe_set.update(universe)
@@ -910,9 +1053,8 @@ def main() -> int:
         # 其余按 universe 顺序每天刷新（更新最新 K 线 + 复权因子）
         day_existing = {p.name.split(".")[0] for p in CACHE.glob("*.day.json.gz")}
         day_missing = [s for s in universe if s not in day_existing]
-        day_rest = sorted((s for s in universe if s in day_existing),
-                          key=lambda s: (s not in watched_set, load_cache_meta(s,"day").get("updatedAt",0)))
-        day_jobs = [(s, "day", PERIODS["day"][1]) for s in day_missing + day_rest
+        day_order = sorted(universe, key=lambda s: (s not in watched_set, load_cache_meta(s,"day").get("updatedAt",0)))
+        day_jobs = [(s, "day", PERIODS["day"][1]) for s in day_order
                     if load_cache_meta(s,'day').get('adjustment',{}).get('source') != 'tdx' or policy.asset_class(s) != 'index']
         if day_missing:
             print(f"day first-pass: {len(day_missing)} missing pushed to front", flush=True)
@@ -953,12 +1095,14 @@ def main() -> int:
     # Directly refresh the watched minute series, then interleave the wider pool.
     watched_minutes = [job for job in m30_jobs if job[0] in watched_set]
     background_minutes = [job for job in m30_jobs if job[0] not in watched_set]
-    jobs = watched_minutes.copy()
-    for i, job in enumerate(day_jobs, 1):
+    watched_days = [job for job in day_jobs if job[0] in watched_set]
+    other_days = [job for job in day_jobs if job[0] not in watched_set]
+    jobs = watched_days + watched_minutes
+    for i, job in enumerate(other_days, 1):
         jobs.append(job)
         if i % 20 == 0 and i // 20 <= len(background_minutes):
             jobs.append(background_minutes[i // 20 - 1])
-    jobs += background_minutes[len(day_jobs) // 20:] + [(s, "backfill", 0) for s in backfill_jobs]
+    jobs += background_minutes[len(other_days) // 20:] + [(s, "backfill", 0) for s in backfill_jobs]
     if not jobs: raise RuntimeError("没有待执行任务")
     workers = max(1, min(args.workers, 4))
     # 死线守卫：从进程启动时刻起算（PROCESS_STARTED，模块加载即起表），
@@ -970,9 +1114,8 @@ def main() -> int:
 
     def run_job(s: str, kind: str, _lim: int):
         if time.monotonic() >= deadline:raise TimeoutError('snapshot collection budget reached')
-        if kind == "backfill":
-            return dayback(s)
-        return fetch(s, kind, _lim), True
+        bars, complete = dayback(s) if kind == "backfill" else (fetch(s, kind, _lim), True)
+        return bars, complete, int(time.time() * 1000)
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(run_job, s, k, lim): (s, k) for s, k, lim in jobs}
@@ -987,7 +1130,7 @@ def main() -> int:
             if k == "m30":
                 minute_attempts[s] = int(time.time())
             try:
-                bars, complete = fut.result()
+                bars, complete, collected_at = fut.result()
             except Exception as exc:
                 failures.append(f"{s} {k}: {exc}")
                 print(f"[{i}/{len(futures)}] FAILED {s} {k}: {exc}", flush=True)
@@ -1000,6 +1143,7 @@ def main() -> int:
                 bars = merge_bars(s, target, bars)
                 options = {"backfilled": complete} if k == "backfill" else {}
                 if target == "day":
+                    options["collectedAt"] = collected_at
                     previous = load_cache_meta(s, "day")
                     archive = QUARANTINED_HISTORY.get((s, "day")) or previous.get("quarantinedHistory") or previous
                     missing_history = bool(archive.get("bars")) and bars[0]["date"] > archive["bars"][0]["date"]
@@ -1035,7 +1179,7 @@ def main() -> int:
     digest = pack_snapshot(out)
     print(f"snapshot={out} sha256={digest} bytes={out.stat().st_size} changed_series={improved}")
     if token and repo:
-        ensure_publish_ready(out, improved, args.require_market_date)
+        ensure_publish_ready(out, improved, args.require_market_date, args.require_closed_market_date)
         publish(out, repo, token, args.keep)
     else:
         print("GITHUB_TOKEN/SNAPSHOT_REPO not set; snapshot built locally only")

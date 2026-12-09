@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       all_a_shares:
-        description: '拉取全体 A 股日线/周线（首次初始化请勾选）'
+        description: '拉取全市场日/周线。关闭时只更新重点股和已纳入快照的基金'
         required: false
         default: true
         type: boolean
@@ -29,7 +29,7 @@ on:
         default: '150'
         type: string
       watchlist_m30_only:
-        description: '仅更新快照内重点标的的 30 分钟线'
+        description: '仅更新重点股和已纳入快照的基金 30 分钟线'
         type: boolean
         required: false
         default: false
@@ -39,13 +39,10 @@ on:
         default: ''
         type: string
   schedule:
-    # 拆班跑：一天 4 班（北京时间 01:30 / 07:30 / 13:30 / 17:30 工作日），
-    # 每班 --max-hours 4 到点收尾必发布快照，班与班靠快照续接（快照即进度）。
-    # 不再单班跑满 6h——GitHub 6h 硬超时强杀会让整班数据全部丢失（实测连丢 3 班）。
-    - cron: '30 17 * * 0'    # 北京周一 01:30（UTC 周日）
-    - cron: '30 23 * * 0'    # 北京周一 07:30
-    - cron: '30 5 * * 1-5'   # 北京 13:30
-    - cron: '30 9 * * 1-5'   # 北京 17:30
+    - cron: '30 17 * * 0'   # 北京时间周一 01:30，续跑历史
+    - cron: '30 23 * * 0'   # 北京时间周一 07:30，续跑历史
+    - cron: '30 5 * * 1-5'  # 北京时间 13:30，短任务刷新重点股和基金分钟线
+    - cron: '12 7 * * 1-5'  # 北京时间 15:12，刷新收盘日线及分钟线
 
 permissions:
   contents: write
@@ -82,24 +79,38 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SNAPSHOT_REPO: ${{ github.repository }}
+          SNAPSHOT_ALL_SHARES: ${{ inputs.all_a_shares }}
           SNAPSHOT_ALL_M30: ${{ inputs.all_m30 }}
           SNAPSHOT_WATCHLIST_M30: ${{ inputs.watchlist_m30_only }}
           SNAPSHOT_BATCH_INDEX: ${{ inputs.batch_index || '0' }}
           SNAPSHOT_BATCH_SIZE: ${{ inputs.batch_size || '100' }}
           SNAPSHOT_BACKFILL_DAYS: ${{ inputs.backfill_days || '150' }}
           SNAPSHOT_MARKET_DATE: ${{ inputs.require_market_date }}
+          SNAPSHOT_SCHEDULE: ${{ github.event.schedule }}
         shell: bash
         run: |
           shared=(--workers 2 --delay 0.8 --keep 7 --max-hours 4)
           if [[ -n "$SNAPSHOT_MARKET_DATE" ]]; then
             shared+=(--require-market-date "$SNAPSHOT_MARKET_DATE")
           fi
-          if [[ "$SNAPSHOT_WATCHLIST_M30" == true ]]; then
+          if [[ "$SNAPSHOT_SCHEDULE" == '12 7 * * 1-5' ]]; then
+            day=$(TZ=Asia/Shanghai date +%F)
+            close=(--require-market-date "$day" --require-closed-market-date)
+            if ! python3 scripts/kline_snapshot.py --m30-refresh 0 "${close[@]}" "${shared[@]}" --max-hours 0.5; then
+              echo "::warning::Priority close snapshot unavailable. Continuing with the full-market refresh."
+            fi
+            python3 scripts/kline_snapshot.py --all-a-shares --m30-refresh 200 --tdx-cache-dir .tdx-daily \
+              "${close[@]}" "${shared[@]}" --max-hours 3.75
+          elif [[ "$SNAPSHOT_SCHEDULE" == '30 5 * * 1-5' ]]; then
+            python3 scripts/kline_snapshot.py --skip-daily-weekly --m30-refresh 0 "${shared[@]}" --max-hours 0.5
+          elif [[ "$SNAPSHOT_WATCHLIST_M30" == true ]]; then
             python3 scripts/kline_snapshot.py --skip-daily-weekly --m30-refresh 0 "${shared[@]}"
           elif [[ "$SNAPSHOT_ALL_M30" == true ]]; then
             python3 scripts/kline_snapshot.py --all-a-shares --all-m30 \
               --batch-index "$SNAPSHOT_BATCH_INDEX" --batch-size "$SNAPSHOT_BATCH_SIZE" \
               --skip-daily-weekly "${shared[@]}"
+          elif [[ "$SNAPSHOT_ALL_SHARES" == false ]]; then
+            python3 scripts/kline_snapshot.py --m30-refresh 0 "${shared[@]}"
           else
             python3 scripts/kline_snapshot.py --all-a-shares \
               --backfill-days "$SNAPSHOT_BACKFILL_DAYS" --m30-refresh 200 --tdx-cache-dir .tdx-daily "${shared[@]}"

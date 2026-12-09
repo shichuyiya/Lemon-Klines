@@ -87,6 +87,52 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(feed.call_args[0][0].startswith("https://ifzq.gtimg.cn/"))
         refresh.assert_called_once_with(symbol,"day",snapshot.PERIODS["day"][1])
 
+    def test_sina_fund_factors_require_complete_identity_window(self):
+        symbol = "sh510300"
+        table = {
+            "total":3,
+            "data":[
+                {"d":"2026-01-19","f":"1","s":"1","u":"0"},
+                {"d":"2025-06-18","f":"1","s":"1","u":"0.123"},
+                {"d":"2024-01-01","f":"1","s":"1","u":"0"},
+            ],
+        }
+        snapshot.sina_fund_identity_since.cache_clear()
+        try:
+            with patch.object(snapshot,"sina_response",return_value=f"var {symbol}qfq="+json.dumps(table)):
+                self.assertEqual(snapshot.sina_fund_identity_since(symbol),"2026-01-19")
+            snapshot.sina_fund_identity_since.cache_clear()
+            table["data"][0]["s"]="1.2"
+            with patch.object(snapshot,"sina_response",return_value=f"var {symbol}qfq="+json.dumps(table)):
+                with self.assertRaisesRegex(ValueError,"no verified"):
+                    snapshot.sina_fund_identity_since(symbol)
+        finally:
+            snapshot.sina_fund_identity_since.cache_clear()
+
+    def test_fund_m30_replacement_requires_complete_old_timestamps(self):
+        symbol = "sh510300"
+        def bar(day, source): return dict(date=f"{day} 15:00", priceSource=source)
+        old = [bar("2026-12-04","eastmoney-qfq"),bar("2026-12-07","eastmoney-qfq")]
+        fresh = [dict(row,priceSource="sina-qfq") for row in old] + [bar("2026-12-08","sina-qfq")]
+        original = {"bars":old,"adjustment":{"mode":"qfq","source":"eastmoney"}}
+        with patch.object(snapshot,"load_cache_bars",return_value=old), patch.object(snapshot,"load_cache_meta",return_value=original):
+            with self.assertRaisesRegex(ValueError,"禁止混合"):
+                snapshot.merge_bars(symbol,"m30",fresh[1:])
+            self.assertEqual(snapshot.merge_bars(symbol,"m30",fresh),fresh)
+            self.assertEqual(snapshot.QUARANTINED_HISTORY.pop((symbol,"m30")),original)
+
+    def test_market_date_reports_closed_daily_coverage_not_intraday_max(self):
+        trade = "2026-12-09"
+        inf = {"bars":[{"date":"2026-12-08"},{"date":trade}]}
+        def captured(at):
+            return int(snapshot.datetime.fromisoformat(trade+"T"+at+"+08:00").timestamp()*1000)
+        earlier = snapshot.closed_day_for_series(dict(inf,collectedAt=captured("14:59:00")),trade)
+        closed = snapshot.closed_day_for_series(dict(inf,collectedAt=captured("15:12:01")),trade)
+        self.assertEqual(earlier,"2026-12-08")
+        self.assertEqual(closed,trade)
+        coverage = snapshot.closed_daily_coverage({"sh510300":earlier,"sz000938":closed},{"sh510300","sz000938","sz300059"})
+        self.assertEqual(coverage,{"tradeDate":trade,"ready":1,"expected":3})
+
     def test_m30_same_date_stale_day_close_is_retried(self):
         symbol = "sz000938"
         raw = [["20261208"+time.replace(":",""),10,11,12,9,100] for time in snapshot.M30_CLOSES]
