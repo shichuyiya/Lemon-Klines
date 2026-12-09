@@ -189,14 +189,23 @@ def fetch(symbol: str, period: str, limit: int) -> list[dict]:
     daily = load_cache_meta(symbol, "day")
     basis = daily.get("adjustment", {})
     reference = daily.get("bars", []) if trusted_tencent_daily(basis) else []
-    last_closed = max((bar["date"][:10] for bar in out if bar["date"].endswith(" 15:00")), default="")
-    if not reference or reference[-1]["date"] < last_closed:
+    quote = (node.get("qt") or {}).get(symbol)
+    live_day, live_time = minute_quote_time(quote)
+    newest_day = out[-1]["date"][:10]
+    open_session = live_day == newest_day and live_time < "15:00"
+    closed_rows = [bar for bar in out if bar["date"][:10] < live_day] if open_session else out
+    last_closed = max((bar["date"][:10] for bar in closed_rows if bar["date"].endswith(" 15:00")), default="")
+    intraday = open_session and live_time >= "10:00"
+    verified = verify_tencent_m30(closed_rows, reference)
+    if intraday or not verified or verified[-1]["date"][:10] < last_closed:
         try:
             reference = fetch_tencent_adjusted(symbol, "day", PERIODS["day"][1])
+            verified = verify_tencent_m30(closed_rows, reference)
         except Exception:
-            if not reference:
+            if not verified:
                 raise
-    verified = verify_tencent_m30(out, reference)
+    if intraday:
+        verified += verify_tencent_intraday_m30(out, reference, verified, quote)
     if not verified:
         raise ValueError("No contiguous Tencent m30 sessions agree with qfq daily prices")
     return verified
@@ -278,6 +287,42 @@ def verify_tencent_m30(raw: list[dict], daily: list[dict]) -> list[dict]:
         sessions.append(bars)
     return [{**bar, "priceSource": "tencent-qfq"} for bars in reversed(sessions) for bar in bars]
 
+
+
+def minute_quote_time(quote) -> tuple[str, str]:
+    stamp = quote[30] if isinstance(quote, list) and len(quote) > 34 else ""
+    if not isinstance(stamp, str) or not re.fullmatch(r"\d{14}", stamp):
+        return "", ""
+    return f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}", f"{stamp[8:10]}:{stamp[10:12]}"
+
+
+def verify_tencent_intraday_m30(raw: list[dict], daily: list[dict], closed: list[dict], quote) -> list[dict]:
+    """Use completed slots only, with a matching raw quote and explicit qfq daily reference."""
+    day, as_of = minute_quote_time(quote)
+    if not day or not ("10:00" <= as_of < "15:00") or len(daily) < 2 or not closed:
+        return []
+    reference = daily[-1]
+    if reference["date"] != day or closed[-1]["date"] != daily[-2]["date"] + " 15:00":
+        return []
+    if reference.get("priceSource") != "tencent-qfq" or not policy.valid_bar(reference):
+        return []
+    try:
+        raw_quote = {k: float(quote[i]) for k, i in (("open", 5), ("close", 3), ("high", 33), ("low", 34))}
+    except (TypeError, ValueError):
+        return []
+    tol = .0011
+    if not policy.valid_bar(raw_quote) or not repair_adjustment.matches(raw_quote, reference, tol):
+        return []
+    bars = [bar for bar in raw if bar["date"][:10] == day and bar["date"][11:] <= as_of]
+    if not bars or tuple(bar["date"][11:] for bar in bars) != tuple(t for t in M30_CLOSES if t <= as_of):
+        return []
+    if abs(bars[0]["open"] - reference["open"]) > tol or any(
+        bar.get("priceSource") != "tencent-raw" or not policy.valid_bar(bar)
+        or bar["low"] < reference["low"] - tol or bar["high"] > reference["high"] + tol
+        for bar in bars
+    ):
+        return []
+    return [{**bar, "priceSource": "tencent-qfq"} for bar in bars]
 
 def save_cache(symbol: str, period: str, bars: list[dict], **extra) -> bool:
     CACHE.mkdir(parents=True, exist_ok=True)

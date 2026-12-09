@@ -87,6 +87,40 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(feed.call_args[0][0].startswith("https://ifzq.gtimg.cn/"))
         refresh.assert_called_once_with(symbol,"day",snapshot.PERIODS["day"][1])
 
+    def test_m30_same_date_stale_day_close_is_retried(self):
+        symbol = "sz000938"
+        raw = [["20261208"+time.replace(":",""),10,11,12,9,100] for time in snapshot.M30_CLOSES]
+        response = {"data": {symbol: {"m30":raw}}}
+        basis = {"schema":3,"source":"tencent","mode":"qfq","method":"provider-qfq"}
+        datum = {"date":"2026-12-08","open":10,"high":12,"low":9,"close":11,"priceSource":"tencent-qfq"}
+        stale = {"adjustment":basis,"bars":[dict(datum,close=10.5)]}
+        with (
+            patch.object(snapshot,"load_cache_meta",return_value=stale),
+            patch.object(snapshot,"http_json",return_value=response),
+            patch.object(snapshot,"fetch_tencent_adjusted",return_value=[datum]) as refresh,
+            patch.object(snapshot.time,"sleep"),
+        ):
+            result=snapshot.fetch(symbol,"m30",482)
+        self.assertEqual(result[-1]["date"],"2026-12-08 15:00")
+        refresh.assert_called_once_with(symbol,"day",snapshot.PERIODS["day"][1])
+
+    def test_m30_intraday_uses_only_completed_slots_with_matching_qfq_basis(self):
+        prior, today = "2026-12-08", "2026-12-09"
+        day = dict(date=today,open=10,high=12,low=9,close=11,priceSource="tencent-qfq")
+        daily = [dict(day,date=prior),day]
+        closed = [dict(day,date=f"{prior} 15:00")]
+        bars = [dict(day,date=f"{today} {t}",priceSource="tencent-raw") for t in snapshot.M30_CLOSES[:3]]
+        quote = [""] * 35
+        for i, value in {3:"11",5:"10",30:"20261209103651",33:"12",34:"9"}.items():
+            quote[i] = value
+        verified = snapshot.verify_tencent_intraday_m30(bars,daily,closed,quote)
+        self.assertEqual([b["date"] for b in verified],[f"{today} 10:00",f"{today} 10:30"])
+        self.assertTrue(all(b["priceSource"]=="tencent-qfq" for b in verified))
+        self.assertEqual(snapshot.verify_tencent_intraday_m30(bars[1:],daily,closed,quote),[])
+        self.assertEqual(snapshot.verify_tencent_intraday_m30(bars,daily,[],quote),[])
+        quote[5] = "9"
+        self.assertEqual(snapshot.verify_tencent_intraday_m30(bars,daily,closed,quote),[])
+
     def test_m30_does_not_use_old_unverified_tencent_daily_label(self):
         symbol = 'sz000938'
         raw = ['202612021000',10,11,12,9,100]
