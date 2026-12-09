@@ -159,13 +159,15 @@ class PolicyTests(unittest.TestCase):
         quote = [""] * 35
         for i, value in {3:"11",5:"10",30:"20261209103651",33:"12",34:"9"}.items():
             quote[i] = value
-        verified = snapshot.verify_tencent_intraday_m30(bars,daily,closed,quote)
+        minute_quote = quote.copy()
+        minute_quote[3] = "10.8"
+        verified = snapshot.verify_tencent_intraday_m30(bars,daily,closed,minute_quote,quote)
         self.assertEqual([b["date"] for b in verified],[f"{today} 10:00",f"{today} 10:30"])
         self.assertTrue(all(b["priceSource"]=="tencent-qfq" for b in verified))
-        self.assertEqual(snapshot.verify_tencent_intraday_m30(bars[1:],daily,closed,quote),[])
-        self.assertEqual(snapshot.verify_tencent_intraday_m30(bars,daily,[],quote),[])
+        self.assertEqual(snapshot.verify_tencent_intraday_m30(bars[1:],daily,closed,minute_quote,quote),[])
+        self.assertEqual(snapshot.verify_tencent_intraday_m30(bars,daily,[],minute_quote,quote),[])
         quote[5] = "9"
-        self.assertEqual(snapshot.verify_tencent_intraday_m30(bars,daily,closed,quote),[])
+        self.assertEqual(snapshot.verify_tencent_intraday_m30(bars,daily,closed,minute_quote,quote),[])
 
     def test_m30_does_not_use_old_unverified_tencent_daily_label(self):
         symbol = 'sz000938'

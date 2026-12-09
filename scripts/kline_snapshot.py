@@ -199,15 +199,19 @@ def fetch_primary(symbol: str, period: str, limit: int) -> list[dict]:
     last_closed = max((bar["date"][:10] for bar in closed_rows if bar["date"].endswith(" 15:00")), default="")
     intraday = open_session and live_time >= "10:00"
     verified = verify_tencent_m30(closed_rows, reference)
+    reference_quote = None
     if intraday or not verified or verified[-1]["date"][:10] < last_closed:
         try:
-            reference = fetch_tencent_adjusted(symbol, "day", PERIODS["day"][1])
+            if intraday:
+                reference, reference_quote = fetch_tencent_adjusted_quote(symbol, "day", PERIODS["day"][1])
+            else:
+                reference = fetch_tencent_adjusted(symbol, "day", PERIODS["day"][1])
             verified = verify_tencent_m30(closed_rows, reference)
         except Exception:
             if not verified:
                 raise
-    if intraday:
-        verified += verify_tencent_intraday_m30(out, reference, verified, quote)
+    if intraday and reference_quote:
+        verified += verify_tencent_intraday_m30(out, reference, verified, quote, reference_quote)
     if not verified:
         raise ValueError("No contiguous Tencent m30 sessions agree with qfq daily prices")
     return verified
@@ -303,6 +307,10 @@ def fetch_sina_fund(symbol: str, period: str, limit: int) -> list[dict]:
     return bars
 
 def fetch_tencent_adjusted(symbol: str, period: str, limit: int) -> list[dict]:
+    return fetch_tencent_adjusted_quote(symbol, period, limit)[0]
+
+
+def fetch_tencent_adjusted_quote(symbol: str, period: str, limit: int) -> tuple[list[dict], list | None]:
     url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},{period},,,{limit},qfq"
     data = http_json(url).get("data")
     node = (data.get(symbol) or {}) if isinstance(data, dict) else {}
@@ -324,7 +332,7 @@ def fetch_tencent_adjusted(symbol: str, period: str, limit: int) -> list[dict]:
             continue
     if not out:
         raise ValueError(f"Tencent returned no {period} qfq prices")
-    return out
+    return out, (node.get("qt") or {}).get(symbol)
 
 
 M30_CLOSES = ("10:00", "10:30", "11:00", "11:30", "13:30", "14:00", "14:30", "15:00")
@@ -387,10 +395,13 @@ def minute_quote_time(quote) -> tuple[str, str]:
     return f"{stamp[:4]}-{stamp[4:6]}-{stamp[6:8]}", f"{stamp[8:10]}:{stamp[10:12]}"
 
 
-def verify_tencent_intraday_m30(raw: list[dict], daily: list[dict], closed: list[dict], quote) -> list[dict]:
-    """Use completed slots only, with a matching raw quote and explicit qfq daily reference."""
-    day, as_of = minute_quote_time(quote)
-    if not day or not ("10:00" <= as_of < "15:00") or len(daily) < 2 or not closed:
+def verify_tencent_intraday_m30(raw: list[dict], daily: list[dict], closed: list[dict],
+                                minute_quote, daily_quote) -> list[dict]:
+    """Use closed slots present as of both samples; verify qfq against its own raw quote."""
+    day, minute_time = minute_quote_time(minute_quote)
+    daily_day, daily_time = minute_quote_time(daily_quote)
+    as_of = min(minute_time, daily_time)
+    if not day or day != daily_day or not ("10:00" <= as_of < "15:00") or len(daily) < 2 or not closed:
         return []
     reference = daily[-1]
     if reference["date"] != day or closed[-1]["date"] != daily[-2]["date"] + " 15:00":
@@ -398,7 +409,7 @@ def verify_tencent_intraday_m30(raw: list[dict], daily: list[dict], closed: list
     if reference.get("priceSource") != "tencent-qfq" or not policy.valid_bar(reference):
         return []
     try:
-        raw_quote = {k: float(quote[i]) for k, i in (("open", 5), ("close", 3), ("high", 33), ("low", 34))}
+        raw_quote = {k: float(daily_quote[i]) for k, i in (("open", 5), ("close", 3), ("high", 33), ("low", 34))}
     except (TypeError, ValueError):
         return []
     tol = .0011
