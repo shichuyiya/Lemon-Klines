@@ -34,6 +34,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from bisect import bisect_right
+from decimal import Decimal
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -232,7 +234,7 @@ def fetch(symbol: str, period: str, limit: int) -> list[dict]:
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
         return fetch_sina_fund(symbol, period, limit)
     prior = existing.get("bars", [])
-    if prior and (bars[-1]["date"] < prior[-1]["date"] or (
+    if prior and (bars[-1]["date"] <= prior[-1]["date"] or (
         period == "m30" and bars[0]["priceSource"] != prior[0].get("priceSource")
         and not {bar["date"] for bar in prior} <= {bar["date"] for bar in bars}
     )):
@@ -255,7 +257,7 @@ def sina_response(url: str) -> str:
 
 
 @lru_cache(maxsize=256)
-def sina_fund_identity_since(symbol: str) -> str:
+def sina_fund_cash_offsets(symbol: str) -> tuple[tuple[str, ...], tuple[Decimal, ...]]:
     text = sina_response(f"https://finance.sina.com.cn/realstock/company/{symbol}/qfq.js")
     name = f"var {symbol}qfq="
     if not text.startswith(name):
@@ -269,21 +271,25 @@ def sina_fund_identity_since(symbol: str) -> str:
         d = date.fromisoformat(row["d"]).isoformat()
         if d in stages:
             raise ValueError("duplicate Sina factor date")
-        stages[d] = tuple(float(row[k]) for k in ("f", "s", "u"))
-    boundary = ""
-    for d in sorted(stages):
-        unchanged = stages[d] == (1, 1, 0)
-        if not unchanged:
-            boundary = ""
-        elif not boundary:
-            boundary = d
-    if not boundary:
-        raise ValueError("Sina fund has no verified untransformed qfq suffix")
-    return boundary
+        stages[d] = tuple(Decimal(row[k]) for k in ("f", "s", "u"))
+    days, offsets = [], []
+    # In cash-only regimes the provider's u is cumulative cash per share to subtract.
+    # Splits and non-cash transformations remain outside the verified window.
+    for d, (factor, scale, offset) in sorted(stages.items()):
+        if factor != 1 or scale != 1 or not offset.is_finite() or offset < 0:
+            days, offsets = [], []
+            continue
+        if offsets and offset > offsets[-1]:
+            days, offsets = [], []
+        days.append(d)
+        offsets.append(offset)
+    if not offsets or offsets[-1] != 0:
+        raise ValueError("Sina fund has no verified cash-only qfq window")
+    return tuple(days), tuple(offsets)
 
 
 def fetch_sina_fund(symbol: str, period: str, limit: int) -> list[dict]:
-    since = sina_fund_identity_since(symbol)
+    days, offsets = sina_fund_cash_offsets(symbol)
     scale = {"day": 240, "m30": 30}[period]
     params = urllib.parse.urlencode({"symbol": symbol, "scale": scale, "ma": "no", "datalen": min(limit, 1023)})
     text = sina_response("https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_b=/CN_MarketDataService.getKLineData?" + params)
@@ -295,10 +301,12 @@ def fetch_sina_fund(symbol: str, period: str, limit: int) -> list[dict]:
     bars = []
     for row in data:
         t = row["day"][:10 if period == "day" else 16]
-        if t[:10] < since or (period == "m30" and (t > now or t[11:] not in M30_CLOSES)):
+        stage = bisect_right(days, t[:10]) - 1
+        if stage < 0 or (period == "m30" and (t > now or t[11:] not in M30_CLOSES)):
             continue
-        bars.append(dict(date=t, open=float(row["open"]), high=float(row["high"]), low=float(row["low"]),
-                         close=float(row["close"]), volume=float(row["volume"]), amount=float(row.get("amount", 0)),
+        offset = offsets[stage]
+        prices = {key: float(Decimal(row[key]) - offset) for key in ("open", "high", "low", "close")}
+        bars.append(dict(date=t, **prices, volume=float(row["volume"]), amount=float(row.get("amount", 0)),
                          priceSource="sina-qfq"))
     if not bars or not all(policy.valid_bar(bar) for bar in bars):
         raise ValueError("no usable ETF prices within the verified unchanged adjustment window")
@@ -439,6 +447,8 @@ def save_cache(symbol: str, period: str, bars: list[dict], **extra) -> bool:
         day_meta = load_cache_meta(symbol, "day").get("adjustment")
         if day_meta:
             payload["adjustment"] = day_meta
+    if sources == {"sina-qfq"} and policy.asset_class(symbol) == "fund":
+        payload["adjustment"]["method"] = "cash-dividend-factors"
     if sources == {"tencent-qfq"}:
         if period == "day":
             payload["adjustment"]["method"] = "provider-qfq"
@@ -498,6 +508,13 @@ def load_cache_meta(symbol: str, period: str) -> dict:
         return {}
 
 
+
+def is_non_trading_placeholder(bar: dict) -> bool:
+    if bar.get("volume") != 0 or not policy.valid_bar(bar):
+        return False
+    amount = bar.get("amount")
+    return amount == 0 or (amount is None and bar["open"] == bar["high"] == bar["low"] == bar["close"])
+
 def merge_bars(symbol: str, period: str, fresh: list[dict]) -> list[dict]:
     """增量合并：m30 接口只回约 482 根、day/week 回最近约 640 根，直接覆盖都会
     滚动丢历史。旧文件 + 新拉取按 date 去重（新值优先），按时间排序后整体保留。"""
@@ -547,7 +564,7 @@ def merge_bars(symbol: str, period: str, fresh: list[dict]) -> list[dict]:
         if (period == "m30" and policy.asset_class(symbol) == "fund"
                 and new_source in ({"sina-qfq"}, {"tencent-qfq"}, {"eastmoney-qfq"})
                 and fresh[-1]["date"] > old[-1]["date"]
-                and all(bar["date"] in fresh_dates for bar in old)):
+                and all(bar["date"] in fresh_dates or is_non_trading_placeholder(bar) for bar in old)):
             QUARANTINED_HISTORY[(symbol, period)] = load_cache_meta(symbol, period)
             return fresh
         raise ValueError("分钟历史来源或复权口径未验证，保留隔离文件，禁止混合拼接")
@@ -1000,6 +1017,7 @@ def main() -> int:
     ap.add_argument("--backfill-days", type=int, default=0,
                     help="历史回填模式：为 N 只最早日线仍不全的股票向上市首日翻页补齐（0 关闭）")
     ap.add_argument("--skip-daily-weekly", action="store_true", help="批量补分钟线时跳过日线/周线")
+    ap.add_argument("--skip-futures", action="store_true", help="保留快照中的期货缓存，优先发布收盘日线与分钟线")
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--delay", type=float, default=0.6, help="每个行情请求前的秒数间隔")
     ap.add_argument("--keep", type=int, default=7)
@@ -1183,7 +1201,7 @@ def main() -> int:
     attempt_temp.replace(attempt_path)
     if failures:
         print(f"completed with {len(failures)}/{len(jobs)} failed requests", file=sys.stderr)
-    if not args.skip_daily_weekly and time.monotonic() < deadline:
+    if not args.skip_daily_weekly and not args.skip_futures and time.monotonic() < deadline:
         fok, ffail = ingest_futures(deadline)
         print(f"futures ingested: {fok}, failed: {ffail}", flush=True)
     out = ROOT / "kline-snapshot.ksnap"

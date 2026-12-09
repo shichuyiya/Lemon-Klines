@@ -33,6 +33,11 @@ on:
         type: boolean
         required: false
         default: false
+      require_closed_market_date:
+        description: '将目标日期用作已收盘日线的验证门槛'
+        type: boolean
+        required: false
+        default: false
       require_market_date:
         description: '发布要求的最低已校验日线交易日期（YYYY-MM-DD；留空不限）'
         required: false
@@ -87,16 +92,20 @@ jobs:
           SNAPSHOT_BACKFILL_DAYS: ${{ inputs.backfill_days || '150' }}
           SNAPSHOT_MARKET_DATE: ${{ inputs.require_market_date }}
           SNAPSHOT_SCHEDULE: ${{ github.event.schedule }}
+          SNAPSHOT_REQUIRE_CLOSE: ${{ inputs.require_closed_market_date }}
         shell: bash
         run: |
           shared=(--workers 2 --delay 0.8 --keep 7 --max-hours 4)
           if [[ -n "$SNAPSHOT_MARKET_DATE" ]]; then
             shared+=(--require-market-date "$SNAPSHOT_MARKET_DATE")
           fi
+          if [[ "$SNAPSHOT_REQUIRE_CLOSE" == true ]]; then
+            shared+=(--require-closed-market-date)
+          fi
           if [[ "$SNAPSHOT_SCHEDULE" == '12 7 * * 1-5' ]]; then
             day=$(TZ=Asia/Shanghai date +%F)
             close=(--require-market-date "$day" --require-closed-market-date)
-            if ! python3 scripts/kline_snapshot.py --m30-refresh 0 "${close[@]}" "${shared[@]}" --max-hours 0.5; then
+            if ! python3 scripts/kline_snapshot.py --m30-refresh 0 --skip-futures "${close[@]}" "${shared[@]}" --max-hours 0.5; then
               echo "::warning::Priority close snapshot unavailable. Continuing with the full-market refresh."
             fi
             python3 scripts/kline_snapshot.py --all-a-shares --m30-refresh 200 --tdx-cache-dir .tdx-daily \
@@ -110,7 +119,7 @@ jobs:
               --batch-index "$SNAPSHOT_BATCH_INDEX" --batch-size "$SNAPSHOT_BATCH_SIZE" \
               --skip-daily-weekly "${shared[@]}"
           elif [[ "$SNAPSHOT_ALL_SHARES" == false ]]; then
-            python3 scripts/kline_snapshot.py --m30-refresh 0 "${shared[@]}"
+            python3 scripts/kline_snapshot.py --m30-refresh 0 --skip-futures "${shared[@]}"
           else
             python3 scripts/kline_snapshot.py --all-a-shares \
               --backfill-days "$SNAPSHOT_BACKFILL_DAYS" --m30-refresh 200 --tdx-cache-dir .tdx-daily "${shared[@]}"

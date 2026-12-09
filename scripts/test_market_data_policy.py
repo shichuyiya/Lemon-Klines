@@ -87,7 +87,7 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(feed.call_args[0][0].startswith("https://ifzq.gtimg.cn/"))
         refresh.assert_called_once_with(symbol,"day",snapshot.PERIODS["day"][1])
 
-    def test_sina_fund_factors_require_complete_identity_window(self):
+    def test_sina_fund_factors_apply_cash_only_windows(self):
         symbol = "sh510300"
         table = {
             "total":3,
@@ -97,17 +97,27 @@ class PolicyTests(unittest.TestCase):
                 {"d":"2024-01-01","f":"1","s":"1","u":"0"},
             ],
         }
-        snapshot.sina_fund_identity_since.cache_clear()
+        snapshot.sina_fund_cash_offsets.cache_clear()
         try:
             with patch.object(snapshot,"sina_response",return_value=f"var {symbol}qfq="+json.dumps(table)):
-                self.assertEqual(snapshot.sina_fund_identity_since(symbol),"2026-01-19")
-            snapshot.sina_fund_identity_since.cache_clear()
+                days, offsets = snapshot.sina_fund_cash_offsets(symbol)
+                self.assertEqual(days, ("2025-06-18", "2026-01-19"))
+                self.assertEqual(offsets, (snapshot.Decimal("0.123"), snapshot.Decimal("0")))
+            data = json.dumps([
+                {"day":"2026-01-16","open":"4.500","close":"4.500","high":"4.510","low":"4.490","volume":"100"},
+                {"day":"2026-01-19","open":"4.360","close":"4.365","high":"4.380","low":"4.350","volume":"200"},
+            ])
+            with patch.object(snapshot,"sina_response",return_value=f"var _b=({data});"):
+                bars = snapshot.fetch_sina_fund(symbol,"day",2)
+                self.assertEqual([bar["close"] for bar in bars],[4.377,4.365])
+                self.assertEqual([bar["volume"] for bar in bars],[100,200])
+            snapshot.sina_fund_cash_offsets.cache_clear()
             table["data"][0]["s"]="1.2"
             with patch.object(snapshot,"sina_response",return_value=f"var {symbol}qfq="+json.dumps(table)):
                 with self.assertRaisesRegex(ValueError,"no verified"):
-                    snapshot.sina_fund_identity_since(symbol)
+                    snapshot.sina_fund_cash_offsets(symbol)
         finally:
-            snapshot.sina_fund_identity_since.cache_clear()
+            snapshot.sina_fund_cash_offsets.cache_clear()
 
     def test_fund_m30_replacement_requires_complete_old_timestamps(self):
         symbol = "sh510300"
@@ -120,6 +130,15 @@ class PolicyTests(unittest.TestCase):
                 snapshot.merge_bars(symbol,"m30",fresh[1:])
             self.assertEqual(snapshot.merge_bars(symbol,"m30",fresh),fresh)
             self.assertEqual(snapshot.QUARANTINED_HISTORY.pop((symbol,"m30")),original)
+            old[0].update(open=4,close=4,high=4,low=4,volume=0)
+            self.assertEqual(snapshot.merge_bars(symbol,"m30",fresh[1:]),fresh[1:])
+            self.assertEqual(snapshot.QUARANTINED_HISTORY.pop((symbol,"m30")),original)
+            old[0].update(high=4.001,close=4.001,amount=0)
+            self.assertEqual(snapshot.merge_bars(symbol,"m30",fresh[1:]),fresh[1:])
+            self.assertEqual(snapshot.QUARANTINED_HISTORY.pop((symbol,"m30")),original)
+            old[0]["amount"]=1
+            with self.assertRaisesRegex(ValueError,"禁止混合"):
+                snapshot.merge_bars(symbol,"m30",fresh[1:])
 
     def test_market_date_reports_closed_daily_coverage_not_intraday_max(self):
         trade = "2026-12-09"
