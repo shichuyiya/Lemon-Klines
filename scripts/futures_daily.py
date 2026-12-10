@@ -38,8 +38,8 @@ SYM_RE = re.compile(r"^[A-Z]{1,3}0$")
 BAR_RE = re.compile(r'\{"d":"([\d\- :]+)","o":"([\d.]+)","h":"([\d.]+)","l":"([\d.]+)","c":"([\d.]+)","v":"([\d.]+)"')
 
 
-def fetch_kline(sym: str, kind: str, retries: int = 3) -> list[dict]:
-    """拉取主连日K/分钟级K线。kind: day | m1 | m5 | m15 | m30 | m60。失败重试，耗尽返回 []。"""
+def fetch_kline(sym: str, kind: str, retries: int = 3) -> tuple[list[dict], list[str]]:
+    """Return validated bars and dates of rejected daily source rows."""
     if not SYM_RE.fullmatch(sym):
         raise ValueError(f"bad futures symbol: {sym!r}")
     if kind == "day":
@@ -60,7 +60,7 @@ def fetch_kline(sym: str, kind: str, retries: int = 3) -> list[dict]:
             match = re.search(r'\((\[.*\])\)',text,re.S)
             if not match: raise RuntimeError('invalid futures JSONP')
             rows = json.loads(match[1])
-            bars = []
+            bars, rejected = [], []
             for r in rows:
                 d = str(r['d'])
                 if kind != 'day': d = d[:16]
@@ -68,14 +68,19 @@ def fetch_kline(sym: str, kind: str, retries: int = 3) -> list[dict]:
                 for source,target in [('p','openInterest'),('s','settlement')]:
                     if r.get(source) not in (None,''): bar[target] = float(r[source])
                 if not all(math.isfinite(bar[k]) for k in ('open','high','low','close','volume')) or not bar['low'] <= min(bar['open'],bar['close']) <= max(bar['open'],bar['close']) <= bar['high'] or bar['volume'] < 0:
-                    raise RuntimeError('invalid futures OHLC')
+                    if kind != 'day':
+                        raise RuntimeError('invalid futures OHLC')
+                    rejected.append(d)
+                    continue
                 bars.append(bar)
             if len({b['date'] for b in bars}) != len(bars): raise RuntimeError('duplicate futures dates')
             bars.sort(key=lambda b:b['date'])
-            return bars
+            if rejected:
+                print(f"sina {sym} day ignored {len(rejected)} invalid source rows: {', '.join(rejected[:5])}", flush=True)
+            return bars, rejected
         except (urllib.error.URLError, TimeoutError, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             last = exc
             print(f"sina {sym} {kind} attempt {attempt}/{retries} failed: {exc}", flush=True)
             time.sleep(5 * attempt)
     print(f"sina {sym} {kind} gave up: {last}", flush=True)
-    return []
+    return [], []

@@ -973,12 +973,13 @@ def ingest_futures(deadline: float) -> tuple[int, int, int]:
             if time.monotonic() >= deadline:
                 break
             try:
-                bars = futures_daily.fetch_kline(symbol[3:], period)
+                bars, rejected = futures_daily.fetch_kline(symbol[3:], period)
                 if not bars:
                     continue
                 merged = merge_bars(symbol, period, bars)
                 if period == "day":
-                    changed += int(save_cache(symbol, period, merged, backfilled=True))
+                    dates = {bar["date"] for bar in merged}
+                    changed += int(save_cache(symbol, period, merged, backfilled=all(d in dates for d in rejected)))
                     changed += int(save_cache(symbol, "week", derive_week_bars(merged)))
                     changed += int(save_cache(symbol, "month", derive_month_bars(merged)))
                 else:

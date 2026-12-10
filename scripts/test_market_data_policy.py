@@ -143,6 +143,17 @@ class PolicyTests(unittest.TestCase):
             snapshot.unpack_snapshot(pack(closed))
             self.assertEqual(target.read_bytes(), closed)
 
+    def test_invalid_old_futures_daily_row_does_not_discard_fresh_sessions(self):
+        valid = {"d": "2026-12-10", "o": "11", "h": "12", "l": "10", "c": "11", "v": "100"}
+        invalid = dict(valid, d="2006-07-04", o="9")
+        wrapped = ("var t=(" + json.dumps([invalid, valid]) + ");").encode()
+        futures = snapshot.futures_daily
+        with patch.object(futures.urllib.request, "urlopen", side_effect=lambda *args, **kwargs: io.BytesIO(wrapped)):
+            bars, rejected = futures.fetch_kline("A0", "day", 1)
+        self.assertEqual(rejected, ["2006-07-04"])
+        self.assertEqual([bar["date"] for bar in bars], ["2026-12-10"])
+        self.assertEqual(bars[0]["priceSource"], "sina-raw")
+
     def test_futures_period_failure_keeps_other_updates_publishable(self):
         symbol = "nf_JM0"
         row = {"date": "2026-12-10 15:00", "open": 10, "close": 10, "high": 10, "low": 10,
@@ -150,7 +161,7 @@ class PolicyTests(unittest.TestCase):
         def fetch(_, period):
             if period == "day":
                 raise RuntimeError("day unavailable")
-            return [row] if period == "m30" else []
+            return ([row] if period == "m30" else []), []
         with tempfile.TemporaryDirectory() as folder, \
              patch.object(snapshot, "CACHE", Path(folder)), \
              patch.object(snapshot, "load_futures_universe", return_value=[{"symbol": symbol, "name": "焦煤", "exchange": "DCE"}]), \
