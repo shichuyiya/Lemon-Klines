@@ -719,7 +719,9 @@ def pack_snapshot(out: Path) -> str:
             if n.endswith(".day.json.gz") and d.get("bars") and basis.get("mode") == "qfq":
                 daily.append((n, d["bars"][-1]["date"]))
                 closed_sessions[n.split(".")[0]] = closed_day_for_series(d, generated)
-                if d.get("quarantinedHistory"):
+                archive = d.get("quarantinedHistory") or {}
+                active_dates = {bar["date"] for bar in d["bars"]}
+                if any(bar["date"] not in active_dates for bar in archive.get("bars", [])):
                     partial.append(n)
     market_date = max((d for _, d in daily), default="")
     universe = {s for s in universe_from_file() if policy.asset_class(s) in ("equity", "fund")}
@@ -799,12 +801,21 @@ def unpack_snapshot(raw: bytes) -> int:
                     previous_bars = existing["bars"]
                     old_verified = bool(previous_bars) and basis.get("status") != "quarantined"
                     new_unverified = incoming_basis.get("status") == "quarantined" or incoming_basis.get("schema") not in (2, 3)
-                    newer_series = period in ("day", "m30") and old_verified and previous_bars[-1]["date"] > new["bars"][-1]["date"]
-                    if old_verified and (new_unverified or newer_series or (
-                        existing.get("updatedAt", 0) >= new.get("updatedAt", 0)
-                        and previous_bars[-1]["date"] >= new["bars"][-1]["date"]
-                    )):
+                    previous_end, incoming_end = previous_bars[-1]["date"], new["bars"][-1]["date"]
+                    newer_series = period in ("day", "m30") and previous_end > incoming_end
+                    if old_verified and (new_unverified or newer_series):
                         continue
+                    if old_verified:
+                        if period == "day" and previous_end == incoming_end and policy.asset_class(symbol) in ("equity", "fund"):
+                            old_settled = closed_day_for_series(existing, previous_end) == previous_end
+                            new_settled = closed_day_for_series(new, incoming_end) == incoming_end
+                            if old_settled and not new_settled:
+                                continue
+                            if new_settled and not old_settled:
+                                old_verified = False  # Ignore write order when the Release has the confirmed close.
+                        if (old_verified and previous_end >= incoming_end
+                                and existing.get("updatedAt", 0) >= new.get("updatedAt", 0)):
+                            continue
                 except (ValueError, KeyError, TypeError):
                     pass
         target = CACHE / name
@@ -859,7 +870,7 @@ def restore_latest_snapshot(repo: str, token: str) -> int:
 def ensure_publish_ready(snapshot: Path, changed_series: int, required_trade_date: date | None,
                          require_closed: bool = False) -> None:
     if not changed_series:
-        raise RuntimeError("No validated stock or index series improved; prior Release retained")
+        raise RuntimeError("No validated market series improved; prior Release retained")
     if required_trade_date:
         with snapshot.open("rb") as stream:
             quality = read_snapshot_header(stream).get("quality", {})
@@ -942,57 +953,48 @@ def load_futures_universe() -> list[dict]:
         return []
 
 
-def ingest_futures(deadline: float) -> tuple[int, int]:
-    """新浪主连灌底座 + 日常刷新：day 全历史单请求拉齐，分钟级周期增量合并。
-
-    品种仅 ~70 个，day+m1/m5/m15/m30/m60 共 6 请求/品种 ≈ 420 请求，全量约 10-15 分钟。
-    - day: 全历史单请求拉齐 + merge（新浪主连无翻页概念，天然只增不减）
-    - m1/m5/m15/m30/m60: 与股票同款 merge_bars 增量合并（各自窗口内只增不减：
-      m1 约 3 个交易日、m5 约 3 周、m15 约 2.5 月、m30 约 4 月、m60 约 9 月）
-    - week/month: 由合并后日线本地推导
-    返回 (处理品种数, 失败数)。
-    """
+def ingest_futures(deadline: float) -> tuple[int, int, int]:
+    """Refresh each futures period independently and count verified changes."""
     universe = load_futures_universe()
     if not universe:
         print("futures universe missing/empty; skip", flush=True)
-        return 0, 0
+        return 0, 0, 0
     (CACHE / "_futures_universe.json").write_text(
         json.dumps(universe, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    ok, failed = 0, 0
-    minute_periods = ("m1", "m5", "m15", "m30", "m60")
+    ok, failed, changed = 0, 0, 0
+    periods = ("day", "m1", "m5", "m15", "m30", "m60")
     for u in universe:
-        if time.monotonic() > deadline:
+        if time.monotonic() >= deadline:
             print(f"futures deadline reached; remaining {len(universe) - ok - failed} varieties next run", flush=True)
             break
-        sym = u["symbol"]  # nf_RB0
-        raw = sym[3:]      # RB0
-        try:
-            day_bars = futures_daily.fetch_kline(raw, "day")
-            if day_bars:
-                merged = merge_bars(sym, "day", day_bars)
-                save_cache(sym, "day", merged, backfilled=True)
-                save_cache(sym, "week", derive_week_bars(merged))
-                save_cache(sym, "month", derive_month_bars(merged))
-            min_counts: dict[str, int] = {}
-            for mp in minute_periods:
-                bars = futures_daily.fetch_kline(raw, mp)
-                if bars:
-                    save_cache(sym, mp, merge_bars(sym, mp, bars))
-                min_counts[mp] = len(bars)
-            got_any = day_bars or any(min_counts.values())
-            if got_any:
-                ok += 1
-                mins = " ".join(f"{k}={v}" for k, v in min_counts.items())
-                print(f"[futures] {sym} {u['name']} day={len(day_bars)} {mins}", flush=True)
-            else:
-                failed += 1
-                print(f"[futures] {sym} {u['name']} FAILED all periods", flush=True)
-        except Exception as exc:  # 单品种失败不阻塞其他品种
+        symbol = u["symbol"]
+        counts = {}
+        for period in periods:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                bars = futures_daily.fetch_kline(symbol[3:], period)
+                if not bars:
+                    continue
+                merged = merge_bars(symbol, period, bars)
+                if period == "day":
+                    changed += int(save_cache(symbol, period, merged, backfilled=True))
+                    changed += int(save_cache(symbol, "week", derive_week_bars(merged)))
+                    changed += int(save_cache(symbol, "month", derive_month_bars(merged)))
+                else:
+                    changed += int(save_cache(symbol, period, merged))
+                counts[period] = len(merged)
+            except (ValueError, OSError, RuntimeError) as exc:
+                print(f"[futures] {symbol} {period} FAILED: {exc}", flush=True)
+        if counts:
+            ok += 1
+            sizes = " ".join(f"{period}={counts.get(period, 0)}" for period in periods)
+            print(f"[futures] {symbol} {u['name']} {sizes}", flush=True)
+        else:
             failed += 1
-            print(f"[futures] {sym} FAILED: {exc}", flush=True)
+            print(f"[futures] {symbol} {u['name']} FAILED all periods", flush=True)
         time.sleep(REQUEST_DELAY + random.random() * 0.2)
-    return ok, failed
-
+    return ok, failed, changed
 
 
 def schedule_m30(universe: list[str], watched: set[str], quota: int, attempts: dict) -> list[str]:
@@ -1217,8 +1219,9 @@ def main() -> int:
     if failures:
         print(f"completed with {len(failures)}/{len(jobs)} failed requests", file=sys.stderr)
     if not args.skip_daily_weekly and not args.skip_futures and time.monotonic() < deadline:
-        fok, ffail = ingest_futures(deadline)
-        print(f"futures ingested: {fok}, failed: {ffail}", flush=True)
+        fok, ffail, fchanged = ingest_futures(deadline)
+        improved += fchanged
+        print(f"futures ingested: {fok}, failed: {ffail}, changed series: {fchanged}", flush=True)
     out = ROOT / "kline-snapshot.ksnap"
     digest = pack_snapshot(out)
     print(f"snapshot={out} sha256={digest} bytes={out.stat().st_size} changed_series={improved}")

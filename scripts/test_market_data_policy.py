@@ -119,6 +119,70 @@ class PolicyTests(unittest.TestCase):
         finally:
             snapshot.sina_fund_factors.cache_clear()
 
+    def test_restore_prefers_confirmed_close_to_same_day_intraday_write(self):
+        name = "sh588710.day.json.gz"
+        series_day = "2026-12-10"
+        bar = {"date": series_day, "open": 1, "close": 1, "high": 1, "low": 1,
+               "volume": 100, "priceSource": "sina-qfq"}
+        def snapshot_file(at):
+            return gzip.compress(json.dumps({
+                "bars": [bar], "collectedAt": at, "updatedAt": 0,
+                "adjustment": {"schema": 2, "source": "sina", "mode": "qfq"},
+            }).encode())
+        def pack(body):
+            header = json.dumps({"files": [{"name": name, "size": len(body)}]}).encode()
+            return snapshot.SNAPSHOT_MAGIC + struct.pack("<I", len(header)) + header + body
+        intraday = snapshot_file(snapshot.datetime.fromisoformat(series_day+"T13:00:00+08:00").timestamp()*1000)
+        closed = snapshot_file(snapshot.datetime.fromisoformat(series_day+"T16:00:00+08:00").timestamp()*1000)
+        with tempfile.TemporaryDirectory() as folder, patch.object(snapshot, "CACHE", Path(folder)):
+            target = Path(folder)/name
+            target.write_bytes(closed)
+            snapshot.unpack_snapshot(pack(intraday))
+            self.assertEqual(target.read_bytes(), closed)
+            target.write_bytes(intraday)
+            snapshot.unpack_snapshot(pack(closed))
+            self.assertEqual(target.read_bytes(), closed)
+
+    def test_futures_period_failure_keeps_other_updates_publishable(self):
+        symbol = "nf_JM0"
+        row = {"date": "2026-12-10 15:00", "open": 10, "close": 10, "high": 10, "low": 10,
+               "volume": 100, "priceSource": "sina-raw"}
+        def fetch(_, period):
+            if period == "day":
+                raise RuntimeError("day unavailable")
+            return [row] if period == "m30" else []
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(snapshot, "CACHE", Path(folder)), \
+             patch.object(snapshot, "load_futures_universe", return_value=[{"symbol": symbol, "name": "焦煤", "exchange": "DCE"}]), \
+             patch.object(snapshot.futures_daily, "fetch_kline", side_effect=fetch), \
+             patch.object(snapshot.time, "sleep"):
+            deadline = snapshot.time.monotonic() + 1
+            self.assertEqual(snapshot.ingest_futures(deadline), (1, 0, 1))
+            self.assertEqual(snapshot.load_cache_bars(symbol, "m30"), [row])
+            self.assertEqual(snapshot.ingest_futures(deadline), (1, 0, 0))
+
+    def test_coverage_lists_only_history_dates_still_missing_from_active_series(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for symbol in ("sh588710", "sh510300"):
+                row = {"date": "2026-12-09", "open": 1, "close": 1, "high": 1, "low": 1,
+                       "volume": 100, "priceSource": "sina-qfq"}
+                active = [row]
+                archived = [dict(row, date="2026-12-08"), row]
+                if symbol == "sh588710":
+                    active = archived
+                payload = {"symbol": symbol, "tf": "day", "bars": active,
+                           "adjustment": {"schema": 2, "source": "sina", "mode": "qfq"},
+                           "quarantinedHistory": {"bars": archived}}
+                (root / f"{symbol}.day.json.gz").write_bytes(gzip.compress(json.dumps(payload).encode()))
+            out = root / "test.ksnap"
+            with patch.object(snapshot, "CACHE", root), patch.object(snapshot, "ROOT", root), \
+                 patch.object(policy, "REQUIRED_INDEXES", ()):
+                snapshot.pack_snapshot(out)
+            with out.open("rb") as stream:
+                quality = snapshot.read_snapshot_header(stream)["quality"]
+            self.assertEqual(quality["partialDailyHistoryFiles"], ["sh510300.day.json.gz"])
+
     def test_sina_fund_split_restores_prior_daily_prices(self):
         symbol = "sh588710"
         table = {"total": 2, "data": [

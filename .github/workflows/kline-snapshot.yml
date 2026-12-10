@@ -46,7 +46,7 @@ on:
   schedule:
     - cron: '30 17 * * 0'   # 北京时间周一 01:30，续跑历史
     - cron: '30 23 * * 0'   # 北京时间周一 07:30，续跑历史
-    - cron: '30 5 * * 1-5'  # 北京时间 13:30，短任务刷新重点股和基金分钟线
+    - cron: '35 3 * * 1-5'  # 北京时间 11:35，午休刷新重点股和基金分钟线
     - cron: '12 7 * * 1-5'  # 北京时间 15:12，刷新收盘日线及分钟线
 
 permissions:
@@ -105,8 +105,8 @@ jobs:
                 exit 0
               fi
               ;;
-            '30 5 * * 1-5')
-              if [[ "$market_weekday" -gt 5 || "$market_time" < '13:30' || ! "$market_time" < '15:12' ]]; then
+            '35 3 * * 1-5')
+              if [[ "$market_weekday" -gt 5 || "$market_time" < '11:35' || ! "$market_time" < '15:12' ]]; then
                 echo "::notice::Skipping delayed midday run at $market_day $market_time China time."
                 exit 0
               fi
@@ -127,7 +127,7 @@ jobs:
             fi
             python3 scripts/kline_snapshot.py --all-a-shares --m30-refresh 200 --tdx-cache-dir .tdx-daily \
               "${close[@]}" "${shared[@]}" --max-hours 3.75
-          elif [[ "$SNAPSHOT_SCHEDULE" == '30 5 * * 1-5' ]]; then
+          elif [[ "$SNAPSHOT_SCHEDULE" == '35 3 * * 1-5' ]]; then
             python3 scripts/kline_snapshot.py --skip-daily-weekly --m30-refresh 0 "${shared[@]}" --max-hours 0.5
           elif [[ "$SNAPSHOT_WATCHLIST_M30" == true ]]; then
             python3 scripts/kline_snapshot.py --skip-daily-weekly --m30-refresh 0 "${shared[@]}"

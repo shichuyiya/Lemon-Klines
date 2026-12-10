@@ -76,10 +76,15 @@ jobs:
                   problems.append(f"快照头部读取失败: {exc}")
               else:
                   quality = header.get("quality", {})
-                  verified_date = quality.get("marketDate")
+                  closed = quality.get("closedDaily")
+                  verified_date = closed.get("tradeDate") if closed else quality.get("marketDate")
+                  if closed:
+                      print(f"收盘日线覆盖: {closed.get('tradeDate')} {closed.get('ready')}/{closed.get('expected')}")
                   quarantined_m30 = sum(n.endswith(".m30.json.gz") for n in quality.get("quarantinedFiles", []))
-                  print(f"已验证日线交易日: {verified_date}，隔离的30分钟线: {quarantined_m30}")
-                  if verified_date and (expect - datetime.fromisoformat(verified_date).date()).days > 1:
+                  print(f"已验证收盘日线交易日: {verified_date}，隔离的30分钟线: {quarantined_m30}")
+                  if closed is not None and not verified_date:
+                      problems.append("快照没有已校验的收盘日线")
+                  elif verified_date and (expect - datetime.fromisoformat(verified_date).date()).days > 1:
                       problems.append(f"已验证日线仍停留在 {verified_date}")
                   names = [f["name"] for f in header["files"]]
                   nf = [n for n in names if n.startswith("nf_")]
