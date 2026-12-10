@@ -998,14 +998,18 @@ def ingest_futures(deadline: float) -> tuple[int, int, int]:
     return ok, failed, changed
 
 
-def schedule_m30(universe: list[str], watched: set[str], quota: int, attempts: dict) -> list[str]:
-    """Refresh watched charts every run; share the remaining quota across recovery and upkeep."""
-    watched_jobs = [symbol for symbol in universe if symbol in watched]
+def schedule_m30(universe: list[str], watched: set[str], quota: int, attempts: dict,
+                 repair_only: bool = False) -> list[str]:
+    """Schedule normal upkeep or prioritize only missing and isolated equities."""
+    watched_jobs = [] if repair_only else [symbol for symbol in universe if symbol in watched]
     if quota <= 0:
         return watched_jobs
     repair, healthy = [], []
     for symbol in universe:
-        if symbol in watched:
+        if repair_only:
+            if policy.asset_class(symbol) != "equity":
+                continue
+        elif symbol in watched:
             continue
         meta = load_cache_meta(symbol, "m30")
         basis = meta.get("adjustment", {})
@@ -1013,6 +1017,8 @@ def schedule_m30(universe: list[str], watched: set[str], quota: int, attempts: d
         target = healthy if verified else repair
         target.append((attempts.get(symbol, 0), meta.get("updatedAt", 0), symbol))
     repair.sort()
+    if repair_only:
+        return [r[2] for r in repair[:quota]]
     healthy.sort()
     repair_quota = min(len(repair), quota - min(len(healthy), max(1, quota // 4)))
     return watched_jobs + [r[2] for r in repair[:repair_quota] + healthy[:quota - repair_quota]]
@@ -1024,6 +1030,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--all-a-shares", action="store_true", help="使用 scripts/universe.json 全量（默认）")
     ap.add_argument("--all-m30", action="store_true", help="将全体 A 股 30 分钟数据按批次拉取")
+    ap.add_argument("--repair-m30-only", action="store_true", help="仅轮换修复缺失或隔离的普通股票30分钟线")
     ap.add_argument("--batch-index", type=int, default=0, help="30 分钟批次编号，从 0 开始")
     ap.add_argument("--batch-size", type=int, default=100, help="每个 30 分钟批次的股票数")
     ap.add_argument("--m30-refresh", type=int, default=200,
@@ -1044,13 +1051,20 @@ def main() -> int:
     ap.add_argument("--require-closed-market-date", action="store_true",
                     help="Validate the requested trading date against settled daily bars")
     args = ap.parse_args()
+    if args.repair_m30_only:
+        if args.all_m30 or args.backfill_days:
+            ap.error("--repair-m30-only cannot be combined with --all-m30 or daily backfill")
+        args.all_a_shares = args.skip_daily_weekly = True
     global REQUEST_DELAY
     REQUEST_DELAY = max(0.0, args.delay)
     if args.batch_index < 0 or args.batch_size <= 0:
         raise RuntimeError("batch-index 必须 >= 0，batch-size 必须 > 0")
     token, repo = os.environ.get("GITHUB_TOKEN", ""), os.environ.get("SNAPSHOT_REPO", "")
     restored = 0
-    if token and repo: restored = restore_latest_snapshot(repo, token)
+    if token and repo:
+        restored = restore_latest_snapshot(repo, token)
+        if args.repair_m30_only and not restored:
+            raise RuntimeError("分钟线补数需要已有共享快照，跳过发布")
     watched = symbols_from_file()
     funds = {symbol for symbol in universe_from_file() if policy.asset_class(symbol) == "fund"}
     funds.update(path.name.split(".")[0] for path in CACHE.glob("*.m30.json.gz")
@@ -1132,7 +1146,8 @@ def main() -> int:
         print(f"m30 batch {args.batch_index}: {start}-{start + len(m30_batch) - 1} / {len(universe)}", flush=True)
         m30_jobs = [(s, "m30", PERIODS["m30"][1]) for s in m30_batch]
     else:
-        candidates = schedule_m30(universe, watched_set, args.m30_refresh if restored else 0, minute_attempts)
+        quota = args.m30_refresh if restored or args.repair_m30_only else 0
+        candidates = schedule_m30(universe, watched_set, quota, minute_attempts, repair_only=args.repair_m30_only)
         m30_jobs = [(s, "m30", PERIODS["m30"][1]) for s in candidates]
         print(f"m30 scheduled {len(candidates)} symbols including watched series", flush=True)
     # Directly refresh the watched minute series, then interleave the wider pool.
@@ -1146,7 +1161,11 @@ def main() -> int:
         if i % 20 == 0 and i // 20 <= len(background_minutes):
             jobs.append(background_minutes[i // 20 - 1])
     jobs += background_minutes[len(other_days) // 20:] + [(s, "backfill", 0) for s in backfill_jobs]
-    if not jobs: raise RuntimeError("没有待执行任务")
+    if not jobs:
+        if args.repair_m30_only:
+            print("No missing or quarantined equity m30 series scheduled; prior Release retained", flush=True)
+            return 0
+        raise RuntimeError("没有待执行任务")
     workers = max(1, min(args.workers, 4))
     # 死线守卫：从进程启动时刻起算（PROCESS_STARTED，模块加载即起表），
     # 覆盖快照恢复/tdx 下载灌底座等前置阶段的耗时。到点放弃剩余任务
@@ -1223,6 +1242,9 @@ def main() -> int:
         fok, ffail, fchanged = ingest_futures(deadline)
         improved += fchanged
         print(f"futures ingested: {fok}, failed: {ffail}, changed series: {fchanged}", flush=True)
+    if args.repair_m30_only and not improved:
+        print("No equity m30 series passed repair this round; attempts saved and prior Release retained", flush=True)
+        return 0
     out = ROOT / "kline-snapshot.ksnap"
     digest = pack_snapshot(out)
     print(f"snapshot={out} sha256={digest} bytes={out.stat().st_size} changed_series={improved}")

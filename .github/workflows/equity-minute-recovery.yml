@@ -1,0 +1,53 @@
+name: Equity 30-minute recovery
+
+on:
+  workflow_call:
+    inputs:
+      snapshot_lock_held:
+        description: 'The calling workflow already holds the shared release lock'
+        type: boolean
+        default: false
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ inputs.snapshot_lock_held && format('equity-minute-recovery-{0}', github.run_id) || 'kline-snapshot' }}
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 190
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore completed progress from prior runs
+        uses: actions/cache/restore@v4
+        with:
+          path: .kline-cache
+          key: kline-progress-${{ github.run_id }}-${{ github.run_attempt }}-m30
+          restore-keys: |
+            kline-progress-
+      - name: Repair and publish 30-minute history
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SNAPSHOT_REPO: ${{ github.repository }}
+        run: |
+          python3 -m unittest discover -s scripts -p 'test_*.py'
+          python3 scripts/kline_snapshot.py --repair-m30-only --m30-refresh 1600 \
+            --workers 2 --delay 0.8 --max-hours 2.5
+      - name: Keep the snapshot coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapshot-quality-m30-${{ github.run_id }}
+          path: snapshot-quality.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Save completed progress
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .kline-cache
+          key: kline-progress-${{ github.run_id }}-${{ github.run_attempt }}-m30

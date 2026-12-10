@@ -87,6 +87,20 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(feed.call_args[0][0].startswith("https://ifzq.gtimg.cn/"))
         refresh.assert_called_once_with(symbol,"day",snapshot.PERIODS["day"][1])
 
+    def test_m30_repair_only_rotates_quarantined_and_missing_equities(self):
+        symbols = ["sh510300", "sh000001", "sz000938", "sz300059", "sz000002", "sz000651"]
+        watched = {"sh510300", "sz000938"}
+        checked = {"bars": [{"date": "2026-12-10 15:00"}], "adjustment": {"mode": "qfq"}}
+        isolated = {**checked, "adjustment": {"mode": "unknown", "status": "quarantined"}}
+        meta = {"sz000938": isolated, "sz000002": isolated, "sz000651": checked}
+        with patch.object(snapshot, "load_cache_meta", side_effect=lambda s, _: meta.get(s, {})):
+            attempts = {"sz000938": 50}
+            self.assertEqual(snapshot.schedule_m30(symbols, watched, 2, attempts, repair_only=True), ["sz000002", "sz300059"])
+            self.assertEqual(snapshot.schedule_m30(symbols, watched, 4, attempts, repair_only=True), ["sz000002", "sz300059", "sz000938"])
+            self.assertEqual(snapshot.schedule_m30(symbols, watched, 0, attempts, repair_only=True), [])
+        with patch.object(snapshot, "load_cache_meta", return_value=checked):
+            self.assertEqual(snapshot.schedule_m30(symbols, watched, 1600, {}, repair_only=True), [])
+
     def test_sina_fund_factors_apply_cash_only_windows(self):
         symbol = "sh510300"
         table = {
