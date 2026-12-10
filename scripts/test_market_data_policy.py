@@ -97,12 +97,12 @@ class PolicyTests(unittest.TestCase):
                 {"d":"2024-01-01","f":"1","s":"1","u":"0"},
             ],
         }
-        snapshot.sina_fund_cash_offsets.cache_clear()
+        snapshot.sina_fund_factors.cache_clear()
         try:
             with patch.object(snapshot,"sina_response",return_value=f"var {symbol}qfq="+json.dumps(table)):
-                days, offsets = snapshot.sina_fund_cash_offsets(symbol)
+                days, factors = snapshot.sina_fund_factors(symbol)
                 self.assertEqual(days, ("2025-06-18", "2026-01-19"))
-                self.assertEqual(offsets, (snapshot.Decimal("0.123"), snapshot.Decimal("0")))
+                self.assertEqual(factors, ((1, snapshot.Decimal("0.123")), (1, 0)))
             data = json.dumps([
                 {"day":"2026-01-16","open":"4.500","close":"4.500","high":"4.510","low":"4.490","volume":"100"},
                 {"day":"2026-01-19","open":"4.360","close":"4.365","high":"4.380","low":"4.350","volume":"200"},
@@ -111,13 +111,35 @@ class PolicyTests(unittest.TestCase):
                 bars = snapshot.fetch_sina_fund(symbol,"day",2)
                 self.assertEqual([bar["close"] for bar in bars],[4.377,4.365])
                 self.assertEqual([bar["volume"] for bar in bars],[100,200])
-            snapshot.sina_fund_cash_offsets.cache_clear()
+            snapshot.sina_fund_factors.cache_clear()
             table["data"][0]["s"]="1.2"
             with patch.object(snapshot,"sina_response",return_value=f"var {symbol}qfq="+json.dumps(table)):
                 with self.assertRaisesRegex(ValueError,"no verified"):
-                    snapshot.sina_fund_cash_offsets(symbol)
+                    snapshot.sina_fund_factors(symbol)
         finally:
-            snapshot.sina_fund_cash_offsets.cache_clear()
+            snapshot.sina_fund_factors.cache_clear()
+
+    def test_sina_fund_split_restores_prior_daily_prices(self):
+        symbol = "sh588710"
+        table = {"total": 2, "data": [
+            {"d": "2026-08-17", "f": "1", "s": "1", "u": "0"},
+            {"d": "1900-01-01", "f": "1", "s": "3", "u": "0"},
+        ]}
+        rows = [
+            {"day": "2025-06-04", "open": "0.999", "close": "1.001", "high": "1.004", "low": "0.987", "volume": "100"},
+            {"day": "2026-08-17", "open": "1.053", "close": "1.114", "high": "1.114", "low": "1.040", "volume": "200"},
+        ]
+        snapshot.sina_fund_factors.cache_clear()
+        try:
+            responses = [f"var {symbol}qfq=" + json.dumps(table), f"var _b=({json.dumps(rows)});"]
+            with patch.object(snapshot, "sina_response", side_effect=responses):
+                bars = snapshot.fetch_sina_fund(symbol, "day", 2)
+            self.assertEqual([bar["date"] for bar in bars], ["2025-06-04", "2026-08-17"])
+            self.assertEqual([bar["close"] for bar in bars], [0.334, 1.114])
+            self.assertEqual([bar["volume"] for bar in bars], [100, 200])
+            self.assertTrue(all(bar["priceSource"] == "sina-qfq" for bar in bars))
+        finally:
+            snapshot.sina_fund_factors.cache_clear()
 
     def test_fund_m30_replacement_requires_complete_old_timestamps(self):
         symbol = "sh510300"

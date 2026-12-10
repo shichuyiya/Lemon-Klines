@@ -35,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from bisect import bisect_right
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -257,7 +257,7 @@ def sina_response(url: str) -> str:
 
 
 @lru_cache(maxsize=256)
-def sina_fund_cash_offsets(symbol: str) -> tuple[tuple[str, ...], tuple[Decimal, ...]]:
+def sina_fund_factors(symbol: str) -> tuple[tuple[str, ...], tuple[tuple[Decimal, Decimal], ...]]:
     text = sina_response(f"https://finance.sina.com.cn/realstock/company/{symbol}/qfq.js")
     name = f"var {symbol}qfq="
     if not text.startswith(name):
@@ -272,24 +272,31 @@ def sina_fund_cash_offsets(symbol: str) -> tuple[tuple[str, ...], tuple[Decimal,
         if d in stages:
             raise ValueError("duplicate Sina factor date")
         stages[d] = tuple(Decimal(row[k]) for k in ("f", "s", "u"))
-    days, offsets = [], []
-    # In cash-only regimes the provider's u is cumulative cash per share to subtract.
-    # Splits and non-cash transformations remain outside the verified window.
-    for d, (factor, scale, offset) in sorted(stages.items()):
-        if factor != 1 or scale != 1 or not offset.is_finite() or offset < 0:
-            days, offsets = [], []
-            continue
-        if offsets and offset > offsets[-1]:
-            days, offsets = [], []
+    days, factors = [], []
+    regime = None
+    # Walk backward from today's unadjusted basis. Cash-only and split-only
+    # chains are supported, but mixed corporate actions need a separate check.
+    for d, (factor, scale, offset) in sorted(stages.items(), reverse=True):
+        if factor != 1 or not scale.is_finite() or scale <= 0 or not offset.is_finite() or offset < 0:
+            break
+        if not factors and (scale != 1 or offset != 0):
+            break
+        if scale != 1 and offset != 0:
+            break
+        stage_regime = "split" if scale != 1 else "cash" if offset != 0 else None
+        if regime and stage_regime and stage_regime != regime:
+            break
+        regime = regime or stage_regime
+        if factors and offset < factors[-1][1]:
+            break
         days.append(d)
-        offsets.append(offset)
-    if not offsets or offsets[-1] != 0:
-        raise ValueError("Sina fund has no verified cash-only qfq window")
-    return tuple(days), tuple(offsets)
-
+        factors.append((scale, offset))
+    if not factors:
+        raise ValueError("Sina fund has no verified qfq window")
+    return tuple(reversed(days)), tuple(reversed(factors))
 
 def fetch_sina_fund(symbol: str, period: str, limit: int) -> list[dict]:
-    days, offsets = sina_fund_cash_offsets(symbol)
+    days, factors = sina_fund_factors(symbol)
     scale = {"day": 240, "m30": 30}[period]
     params = urllib.parse.urlencode({"symbol": symbol, "scale": scale, "ma": "no", "datalen": min(limit, 1023)})
     text = sina_response("https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_b=/CN_MarketDataService.getKLineData?" + params)
@@ -304,8 +311,12 @@ def fetch_sina_fund(symbol: str, period: str, limit: int) -> list[dict]:
         stage = bisect_right(days, t[:10]) - 1
         if stage < 0 or (period == "m30" and (t > now or t[11:] not in M30_CLOSES)):
             continue
-        offset = offsets[stage]
-        prices = {key: float(Decimal(row[key]) - offset) for key in ("open", "high", "low", "close")}
+        scale, offset = factors[stage]
+        prices = {}
+        for key in ("open", "high", "low", "close"):
+            raw = Decimal(row[key])
+            adjusted = raw - offset if scale == 1 else (raw / scale).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+            prices[key] = float(adjusted)
         bars.append(dict(date=t, **prices, volume=float(row["volume"]), amount=float(row.get("amount", 0)),
                          priceSource="sina-qfq"))
     if not bars or not all(policy.valid_bar(bar) for bar in bars):
@@ -448,7 +459,7 @@ def save_cache(symbol: str, period: str, bars: list[dict], **extra) -> bool:
         if day_meta:
             payload["adjustment"] = day_meta
     if sources == {"sina-qfq"} and policy.asset_class(symbol) == "fund":
-        payload["adjustment"]["method"] = "cash-dividend-factors"
+        payload["adjustment"]["method"] = "sina-fund-factors"
     if sources == {"tencent-qfq"}:
         if period == "day":
             payload["adjustment"]["method"] = "provider-qfq"
@@ -1174,12 +1185,16 @@ def main() -> int:
                 if target == "day":
                     options["collectedAt"] = collected_at
                     previous = load_cache_meta(s, "day")
-                    archive = QUARANTINED_HISTORY.get((s, "day")) or previous.get("quarantinedHistory") or previous
-                    missing_history = bool(archive.get("bars")) and bars[0]["date"] > archive["bars"][0]["date"]
+                    archive = previous.get("quarantinedHistory") or QUARANTINED_HISTORY.get((s, "day")) or {}
+                    dates = {bar["date"] for bar in bars}
+                    missing_history = any(
+                        bar["date"] not in dates
+                        for series in (previous, archive) for bar in series.get("bars", [])
+                    )
                     if k == "backfill":
                         options["backfilled"] = complete and not missing_history
-                    elif missing_history or "backfilled" in previous:
-                        options["backfilled"] = bool(previous.get("backfilled")) and not missing_history
+                    elif missing_history or "backfilled" in previous or archive.get("backfilled"):
+                        options["backfilled"] = bool(previous.get("backfilled") or archive.get("backfilled")) and not missing_history
                 changed = save_cache(s, target, bars, **options)
                 if target == "day":
                     week_changed = save_cache(s, "week", derive_week_bars(bars))
