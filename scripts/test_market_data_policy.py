@@ -251,6 +251,26 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"禁止混合"):
                 snapshot.merge_bars(symbol,"m30",fresh[1:])
 
+    def test_delayed_close_targets_latest_completed_weekday(self):
+        cases = {
+            "2026-12-11T08:11:00+08:00": "2026-12-10",
+            "2026-12-11T15:11:00+08:00": "2026-12-10",
+            "2026-12-11T15:12:00+08:00": "2026-12-11",
+            "2026-12-12T08:30:00+08:00": "2026-12-11",
+            "2026-12-14T12:05:00+08:00": "2026-12-11",
+            "2026-12-14T15:12:00+08:00": "2026-12-14",
+        }
+        for start, close in cases.items():
+            with self.subTest(start=start):
+                self.assertEqual(snapshot.latest_weekday_close(snapshot.datetime.fromisoformat(start)).isoformat(), close)
+
+    def test_overnight_restore_does_not_turn_intraday_sample_into_settled_bar(self):
+        series = {"bars": [{"date": "2026-12-10"}, {"date": "2026-12-11"}]}
+        def sampled(at):
+            return dict(series, collectedAt=snapshot.datetime.fromisoformat(at).timestamp()*1000)
+        self.assertEqual(snapshot.closed_day_for_series(sampled("2026-12-11T11:30:00+08:00"), "2026-12-14"), "2026-12-10")
+        self.assertEqual(snapshot.closed_day_for_series(sampled("2026-12-12T08:30:00+08:00"), "2026-12-14"), "2026-12-11")
+
     def test_market_date_reports_closed_daily_coverage_not_intraday_max(self):
         trade = "2026-12-09"
         inf = {"bars":[{"date":"2026-12-08"},{"date":trade}]}

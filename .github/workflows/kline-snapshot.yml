@@ -101,12 +101,6 @@ jobs:
           # GitHub can start a scheduled run many hours after its cron time.
           read -r market_day market_weekday market_time <<< "$(TZ=Asia/Shanghai date '+%F %u %H:%M')"
           case "$SNAPSHOT_SCHEDULE" in
-            '12 7 * * 1-5')
-              if [[ "$market_weekday" -gt 5 || "$market_time" < '15:12' ]]; then
-                echo "::notice::Skipping delayed close run at $market_day $market_time China time."
-                exit 0
-              fi
-              ;;
             '35 3 * * 1-5')
               if [[ "$market_weekday" -gt 5 || "$market_time" < '11:35' || ! "$market_time" < '15:12' ]]; then
                 echo "::notice::Skipping delayed midday run at $market_day $market_time China time."
@@ -123,7 +117,16 @@ jobs:
             shared+=(--require-closed-market-date)
           fi
           if [[ "$SNAPSHOT_SCHEDULE" == '12 7 * * 1-5' ]]; then
-            close=(--require-market-date "$market_day" --require-closed-market-date)
+            close_day=$(PYTHONPATH=scripts python3 -c '
+          import sys
+          from datetime import datetime
+          from kline_snapshot import MARKET_TZ, latest_weekday_close
+          local = datetime.fromisoformat("T".join(sys.argv[1:])).replace(tzinfo=MARKET_TZ)
+          print(latest_weekday_close(local))' "$market_day" "$market_time")
+            if [[ "$close_day" != "$market_day" ]]; then
+              echo "::notice::Delayed close run at $market_day $market_time. Catching up the $close_day close."
+            fi
+            close=(--require-market-date "$close_day" --require-closed-market-date)
             if ! python3 scripts/kline_snapshot.py --m30-refresh 0 --skip-futures "${close[@]}" "${shared[@]}" --max-hours 0.5; then
               echo "::warning::Priority close snapshot unavailable. Continuing with the full-market refresh."
             fi

@@ -39,7 +39,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from functools import lru_cache
 from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -657,18 +657,28 @@ MARKET_TZ = ZoneInfo("Asia/Shanghai")
 DAILY_SETTLED_AFTER = "15:12"
 
 
+def latest_weekday_close(now: datetime) -> date:
+    local = now.astimezone(MARKET_TZ)
+    result = local.date()
+    if local.strftime("%H:%M") < DAILY_SETTLED_AFTER:
+        result -= timedelta(days=1)
+    while result.weekday() >= 5:
+        result -= timedelta(days=1)
+    return result
+
+
 def closed_day_for_series(data: dict, today: str) -> str:
     bars = data.get("bars") or []
     if not bars:
         return ""
     latest = bars[-1]["date"]
     fetched = data.get("collectedAt", data.get("updatedAt", 0))
-    if latest == today and fetched:
+    if latest <= today and fetched:
         captured = datetime.fromtimestamp(fetched / 1000, MARKET_TZ).strftime("%Y-%m-%d %H:%M")
-        if captured >= f"{today} {DAILY_SETTLED_AFTER}":
-            return today
-    return next((bar["date"] for bar in reversed(bars) if bar["date"] < today), "")
-
+        if captured >= f"{latest} {DAILY_SETTLED_AFTER}":
+            return latest
+    # The last bar can be an intraday sample even several days later.
+    return next((bar["date"] for bar in reversed(bars) if bar["date"] < min(today, latest)), "")
 
 def closed_daily_coverage(sessions: dict[str, str], universe: set[str]) -> dict:
     market_day = max(sessions.values(), default="")
@@ -868,18 +878,20 @@ def restore_latest_snapshot(repo: str, token: str) -> int:
 
 
 def ensure_publish_ready(snapshot: Path, changed_series: int, required_trade_date: date | None,
-                         require_closed: bool = False) -> None:
+                         require_closed: bool = False) -> str | None:
     if not changed_series:
         raise RuntimeError("No validated market series improved; prior Release retained")
-    if required_trade_date:
-        with snapshot.open("rb") as stream:
-            quality = read_snapshot_header(stream).get("quality", {})
-        market_date = quality.get("closedDaily", {}).get("tradeDate") if require_closed else quality.get("marketDate")
-        if not market_date or date.fromisoformat(market_date) < required_trade_date:
-            raise RuntimeError(f"Latest verified daily data is {market_date}; expected {required_trade_date}; prior Release retained")
+    if not required_trade_date and not require_closed:
+        return None
+    with snapshot.open("rb") as stream:
+        quality = read_snapshot_header(stream).get("quality", {})
+    market_date = quality.get("closedDaily", {}).get("tradeDate") if require_closed else quality.get("marketDate")
+    if not market_date or (required_trade_date and date.fromisoformat(market_date) < required_trade_date):
+        raise RuntimeError(f"Latest verified daily data is {market_date}; expected {required_trade_date}; prior Release retained")
+    return market_date if require_closed else None
 
 
-def publish(snapshot: Path, repo: str, token: str, keep: int) -> None:
+def publish(snapshot: Path, repo: str, token: str, keep: int, closed_trade_date: str | None = None) -> None:
     base = f"https://api.github.com/repos/{repo}"
     status, raw = gh("GET", f"{base}/releases/tags/kline-snapshot", token)
     if status == 200: release = json.loads(raw)
@@ -888,7 +900,8 @@ def publish(snapshot: Path, repo: str, token: str, keep: int) -> None:
         if status != 201: raise RuntimeError(f"create release failed: HTTP {status} {raw[:300]!r}")
         release = json.loads(raw)
     else: raise RuntimeError(f"read release failed: HTTP {status} {raw[:300]!r}")
-    name = f"kline-snapshot-{datetime.now(timezone.utc).strftime('%Y%m%d')}.ksnap"
+    label = closed_trade_date.replace("-", "") if closed_trade_date else datetime.now(timezone.utc).strftime("%Y%m%d")
+    name = f"kline-snapshot-{label}.ksnap"
     previous = next((a for a in release.get("assets", []) if a.get("name") == name), None)
     staging_name = f"{name}.upload-{time.time_ns()}"
     upload = f"https://uploads.github.com/repos/{repo}/releases/{release['id']}/assets?name={urllib.parse.quote(staging_name)}"
@@ -1249,8 +1262,10 @@ def main() -> int:
     digest = pack_snapshot(out)
     print(f"snapshot={out} sha256={digest} bytes={out.stat().st_size} changed_series={improved}")
     if token and repo:
-        ensure_publish_ready(out, improved, args.require_market_date, args.require_closed_market_date)
-        publish(out, repo, token, args.keep)
+        close_date = ensure_publish_ready(
+            out, improved, args.require_market_date, args.require_closed_market_date or args.repair_m30_only
+        )
+        publish(out, repo, token, args.keep, close_date)
     else:
         print("GITHUB_TOKEN/SNAPSHOT_REPO not set; snapshot built locally only")
     return 0
