@@ -1031,7 +1031,11 @@ def ingest_tdx_daily(cache_dir: str):
             continue
         for symbol in sorted(wanted):
             try:
-                bars = [{**b,'priceSource':'tdx-raw'} for b in histories.get(symbol,[])]
+                raw_bars = histories.get(symbol,[])
+                bars = [{**b,'priceSource':'tdx-raw'} for b in raw_bars if policy.valid_bar(b)]
+                dropped = len(raw_bars) - len(bars)
+                if dropped:
+                    print(f'TDX index {symbol}: dropped {dropped} invalid historical rows',flush=True)
                 if not bars: continue
                 candidate = dict(symbol=symbol,tf='day',bars=bars,instrument=policy.instrument_for(symbol),adjustment=dict(schema=3,source='tdx',mode='raw'))
                 policy.validate_series(symbol+'.day.json.gz',candidate)

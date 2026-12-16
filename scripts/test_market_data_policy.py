@@ -99,9 +99,10 @@ class PolicyTests(unittest.TestCase):
 
     def test_bad_tdx_index_does_not_block_other_indexes(self):
         bad = {"date": "2026-12-16", "open": 10, "high": 11, "low": 12, "close": 10, "amount": 0, "volume": 0}
+        bad_old = dict(bad, date="2026-12-15")
         good = {"date": "2026-12-16", "open": 10, "high": 11, "low": 9, "close": 10, "amount": 0, "volume": 0}
         def histories(market, wanted):
-            return ({'sh000001': [bad], 'sh000688': [good]} if market == 'sh' else {})
+            return ({'sh000001': [bad], 'sh000688': [bad_old, good]} if market == 'sh' else {})
         with tempfile.TemporaryDirectory() as d, patch.object(snapshot, 'CACHE', Path(d)), \
              patch.object(snapshot, 'load_cache_meta', return_value={}), \
              patch.object(snapshot.tdxlday, 'fetch_index_histories', side_effect=histories):
@@ -109,6 +110,8 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(changed, 1)
             self.assertTrue((Path(d) / 'sh000688.day.json.gz').exists())
             self.assertFalse((Path(d) / 'sh000001.day.json.gz').exists())
+            saved = json.loads(gzip.decompress((Path(d) / 'sh000688.day.json.gz').read_bytes()))
+            self.assertEqual([b["date"] for b in saved["bars"]], ["2026-12-16"])
 
     def test_m30_rechecks_stale_adjusted_daily_reference_before_verifying(self):
         symbol = "sz000938"
