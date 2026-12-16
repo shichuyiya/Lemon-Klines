@@ -8,7 +8,7 @@ name: Close daily snapshot
 on:
   schedule:
     - cron: '20 7 * * 1-5'   # 北京时间 15:20，收盘主班次
-    - cron: '55 7 * * 1-5'   # 北京时间 15:55，主班次失败/延迟时的备用班次
+    - cron: '20 8 * * 1-5'   # 北京时间 16:20，主班次失败/延迟时的备用班次
   workflow_dispatch:
     inputs:
       require_date:

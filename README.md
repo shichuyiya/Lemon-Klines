@@ -7,7 +7,7 @@ Lemon Light K 线快照数据仓库：GitHub Actions 拉取行情、校验后打
 | 时间 | 工作流 | 内容 |
 | --- | --- | --- |
 | 11:35 | `minute-intraday.yml` | 重点股/基金 m30 盘中刷新 |
-| 15:20、15:55 | `close-daily.yml` | 全市场日线收盘快照，周/月线随日线自动派生；覆盖率门槛 98% |
+| 15:20、16:20 | `close-daily.yml` | 全市场日线收盘快照，周/月线随日线自动派生；覆盖率门槛 98% |
 | close 成功后 | `close-daily.yml` 的 `close_minute` job | 收盘后重点股/基金 m30 |
 | 19:00、19:45 | `index-close.yml` | TDX 官网日线包更新后补齐 5 个必备指数 |
 | 20:30（周日 10:00） | `maintenance.yml` | 历史回填、全市场 m30 轮转、期货 |
