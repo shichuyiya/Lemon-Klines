@@ -26,6 +26,34 @@ class PolicyTests(unittest.TestCase):
                 snapshot.ensure_publish_ready(path,1,snapshot.date(2026,12,4))
             snapshot.ensure_publish_ready(path,1,snapshot.date(2026,12,3))
 
+    def test_close_publish_requires_coverage_and_fresh_indexes(self):
+        trade = "2026-12-03"
+        def quality(ready, expected, index_last=trade):
+            return {
+                "marketDate": trade,
+                "closedDaily": {"tradeDate": trade, "ready": ready, "expected": expected},
+                "coverage": {"assets": {"index": {"series": [
+                    {"name": f"{symbol}.day.json.gz", "last": index_last}
+                    for symbol in policy.REQUIRED_INDEXES
+                ]}}},
+            }
+        def snapshot_file(directory, value):
+            header = json.dumps({"quality": value, "files": []}).encode()
+            path = Path(directory) / "release.ksnap"
+            path.write_bytes(snapshot.SNAPSHOT_MAGIC + struct.pack("<I", len(header)) + header)
+            return path
+        with tempfile.TemporaryDirectory() as d:
+            path = snapshot_file(d, quality(980, 1000))
+            snapshot.ensure_publish_ready(path, 1, snapshot.date(2026, 12, 3), True, 0.98)
+            path = snapshot_file(d, quality(900, 1000))
+            with self.assertRaisesRegex(RuntimeError, "coverage 900/1000"):
+                snapshot.ensure_publish_ready(path, 1, snapshot.date(2026, 12, 3), True, 0.98)
+            path = snapshot_file(d, quality(1000, 1000, "2026-12-02"))
+            with self.assertRaisesRegex(RuntimeError, "required index sh000001 daily is stale"):
+                snapshot.ensure_publish_ready(path, 1, snapshot.date(2026, 12, 3), True, 0.98)
+            path = snapshot_file(d, quality(1000, 1000))
+            snapshot.ensure_publish_ready(path, 0, snapshot.date(2026, 12, 3), True, 0.98, allow_no_changes=True)
+
     def test_restore_keeps_verified_recovery_and_checks_before_writing(self):
         name = "sh000688.day.json.gz"
         clean = series()
@@ -58,8 +86,9 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'raw prices without qfqday'):
                 repair.tencent_full(symbol)
         response['data'][symbol]['qfqday'] = rows
-        with patch.object(snapshot,'http_json',return_value=response):
+        with patch.object(snapshot,'http_json',return_value=response) as feed:
             self.assertEqual(snapshot.fetch_tencent_adjusted(symbol,'day',640)[0]['priceSource'],'tencent-qfq')
+            self.assertIn('newfqkline/get', feed.call_args[0][0])
 
     def test_m30_schedule_refreshes_watched_series_and_rotates_repair_attempts(self):
         symbols = ["sz000001", "sz000002", "sz000003", "sz000938", "sz300059"]
@@ -420,4 +449,3 @@ class PolicyTests(unittest.TestCase):
             self.assertFalse(Path(d,'test.ksnap').exists())
 
 if __name__=='__main__': unittest.main()
-

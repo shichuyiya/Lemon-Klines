@@ -1,5 +1,10 @@
 name: K-line snapshot
 
+# Manual legacy/fallback full run.  Scheduled close freshness is handled by
+# close-daily.yml, maintenance by maintenance.yml and midday minute 数据 by
+# minute-intraday.yml.  Keeping this workflow dispatch-only avoids competing
+# scheduled runs and duplicate Release writes.
+
 on:
   workflow_dispatch:
     inputs:
@@ -43,12 +48,6 @@ on:
         required: false
         default: ''
         type: string
-  schedule:
-    - cron: '30 17 * * 0'   # 北京时间周一 01:30，续跑历史
-    - cron: '30 23 * * 0'   # 北京时间周一 07:30，续跑历史
-    - cron: '35 3 * * 1-5'  # 北京时间 11:35，午休刷新重点股和基金分钟线
-    - cron: '12 7 * * 1-5'  # 北京时间 15:12，刷新收盘日线及分钟线
-
 permissions:
   contents: write
 

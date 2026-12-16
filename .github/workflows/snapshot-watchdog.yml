@@ -30,7 +30,10 @@ jobs:
           PYTHONPATH=scripts python3 - <<'PY'
           import json, os, re, urllib.request
           from datetime import datetime, timedelta, timezone
-          from kline_snapshot import MAX_HEADER_BYTES, SNAPSHOT_ASSET, read_snapshot_header
+          from kline_snapshot import (
+              MAX_HEADER_BYTES, MIN_CLOSED_COVERAGE, SNAPSHOT_ASSET,
+              close_quality_problems, read_snapshot_header,
+          )
 
           REPO = os.environ["REPO"]
           TOKEN = os.environ["GITHUB_TOKEN"]
@@ -82,10 +85,8 @@ jobs:
                       print(f"收盘日线覆盖: {closed.get('tradeDate')} {closed.get('ready')}/{closed.get('expected')}")
                   quarantined_m30 = sum(n.endswith(".m30.json.gz") for n in quality.get("quarantinedFiles", []))
                   print(f"已验证收盘日线交易日: {verified_date}，隔离的30分钟线: {quarantined_m30}")
-                  if closed is not None and not verified_date:
-                      problems.append("快照没有已校验的收盘日线")
-                  elif verified_date and (expect - datetime.fromisoformat(verified_date).date()).days > 1:
-                      problems.append(f"已验证日线仍停留在 {verified_date}")
+                  problems.extend(close_quality_problems(quality, expect, MIN_CLOSED_COVERAGE))
+                  print(f"收盘覆盖率门槛: {MIN_CLOSED_COVERAGE:.1%}")
                   names = [f["name"] for f in header["files"]]
                   nf = [n for n in names if n.startswith("nf_")]
                   has_manifest = "_futures_universe.json" in names
@@ -106,7 +107,7 @@ jobs:
                           problems.append(f"期货周期 {p} 只有 {c}/70 个品种")
 
           # 3) 最近一次采集运行结论
-          runs = get("/actions/workflows/kline-snapshot.yml/runs?per_page=3")["workflow_runs"]
+          runs = get("/actions/workflows/close-daily.yml/runs?per_page=3")["workflow_runs"]
           last = runs[0] if runs else None
           if last:
               print(f"最近采集: run {last['id']} {last['event']} {last['conclusion'] or last['status']} @ {last['created_at']}")

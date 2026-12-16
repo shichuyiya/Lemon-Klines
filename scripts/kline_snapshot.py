@@ -70,7 +70,14 @@ REQUEST_RETRIES = 2
 COOLDOWN_LOCK = threading.Lock()
 COOLDOWN_UNTIL = 0.0
 QUARANTINED_HISTORY: dict[tuple[str,str], dict] = {}
-QQ_HOSTS = ("web.ifzq.gtimg.cn", "ifzq.gtimg.cn")
+TENCENT_APP_BASES = (
+    "https://web.ifzq.gtimg.cn/appstock/app",
+    "https://ifzq.gtimg.cn/appstock/app",
+    "https://proxy.finance.qq.com/ifzqgtimg/appstock/app",
+)
+FRESH_ONLY = False
+MIN_CLOSED_COVERAGE = 0.98
+ALLOW_NO_CHANGES = False
 SNAPSHOT_MAGIC = b"LKSNAP1"
 SNAPSHOT_ASSET = re.compile(r"kline-snapshot-\d{8}\.ksnap")
 MAX_HEADER_BYTES = 32 * 1024 * 1024
@@ -83,14 +90,26 @@ FQ_PAGE_COUNT = 640
 
 
 def http_json(url: str, retries: int = REQUEST_RETRIES) -> dict:
-    """Fetch a Tencent market endpoint with host rotation + backoff + global cooldown."""
+    """Fetch a Tencent market endpoint with host rotation + backoff + global cooldown.
+
+    Relative paths under /appstock/app are expanded over the three official
+    Tencent hosts.  ``newfqkline/get`` replaced the WAF-blocked
+    ``fqkline/get`` path; rotating hosts spreads normal request load and lets a
+    single unhealthy edge fail over without restarting the whole run.
+    """
     global COOLDOWN_UNTIL
     last: Exception | None = None
     parsed = urllib.parse.urlsplit(url)
-    hosts = tuple(sorted(QQ_HOSTS, key=lambda host: host != parsed.hostname))
-    for attempt in range(retries):
-        host = hosts[attempt % len(hosts)]
-        request_url = urllib.parse.urlunsplit((parsed.scheme, host, parsed.path, parsed.query, parsed.fragment))
+    app_prefix = "/appstock/app/"
+    if parsed.path.startswith(app_prefix):
+        relative = parsed.path[len(app_prefix):]
+        requests = [f"{base}/{relative}?{parsed.query}" for base in TENCENT_APP_BASES]
+    else:
+        requests = [url]
+    attempts = max(retries, len(requests))
+    start = random.randrange(len(requests))
+    for attempt in range(attempts):
+        request_url = requests[(start + attempt) % len(requests)]
         try:
             curl = subprocess.run([
                 "curl", "--ipv4", "--fail-with-body", "--silent", "--show-error", "--location",
@@ -122,9 +141,19 @@ def http_json(url: str, retries: int = REQUEST_RETRIES) -> dict:
             if output.endswith("\n429"):
                 with COOLDOWN_LOCK:
                     COOLDOWN_UNTIL = max(COOLDOWN_UNTIL, time.monotonic() + 30.0)
-        if attempt + 1 < retries:
+        if attempt + 1 < attempts:
             time.sleep(min(30, 2 ** attempt) + random.random())
-    raise RuntimeError(f"tencent request failed after {retries} retries: {last}")
+    raise RuntimeError(f"tencent request failed after {attempts} attempts: {last}")
+
+
+def probe_tencent_kline() -> None:
+    """Fail in seconds, before restoring a snapshot, if the daily endpoint is dead."""
+    url = "https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get?param=sh600000,day,,,5,qfq"
+    payload = http_json(url, retries=2)
+    node = (payload.get("data") or {}).get("sh600000") or {}
+    rows = node.get("qfqday")
+    if not isinstance(rows, list) or len(rows) < 2:
+        raise RuntimeError("Tencent newfqkline health probe returned no qfqday rows")
 
 
 def symbols_from_file() -> list[str]:
@@ -155,10 +184,29 @@ def save_universe(symbols: list[str]) -> None:
 
 def fetch_primary(symbol: str, period: str, limit: int) -> list[dict]:
     if policy.asset_class(symbol) == "index":
-        return repair_adjustment.raw_daily(symbol) if period == "day" else repair_adjustment.request(symbol,period,fqt=0,limit=limit)
+        if period == "day":
+            if FRESH_ONLY:
+                # Index close is raw by contract.  One latest-window request is
+                # enough for the close path; full replay stays in maintenance.
+                rows = repair_adjustment.tencent_page(symbol, "day", adjusted=False, limit=limit)
+                out = []
+                for p in rows:
+                    if len(p) < 6: continue
+                    try:
+                        out.append({"date": p[0], "open": float(p[1]), "close": float(p[2]),
+                                    "high": float(p[3]), "low": float(p[4]), "volume": float(p[5]),
+                                    "amount": 0.0, "priceSource": "tencent-raw"})
+                    except (ValueError, IndexError):
+                        continue
+                if not out:
+                    raise ValueError("Tencent returned no index raw prices")
+                return out
+            return repair_adjustment.raw_daily(symbol)
+        return repair_adjustment.request(symbol,period,fqt=0,limit=limit)
     if period == "day":
-        try:return repair_adjustment.request(symbol,limit=1000)
-        except Exception:pass
+        if not FRESH_ONLY:
+            try:return repair_adjustment.request(symbol,limit=1000)
+            except Exception:pass
     # 等待全局冷却结束（限流窗口期间所有 worker 同步暂停）+ 常规请求间隔
     while True:
         with COOLDOWN_LOCK:
@@ -330,7 +378,7 @@ def fetch_tencent_adjusted(symbol: str, period: str, limit: int) -> list[dict]:
 
 
 def fetch_tencent_adjusted_quote(symbol: str, period: str, limit: int) -> tuple[list[dict], list | None]:
-    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},{period},,,{limit},qfq"
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get?param={symbol},{period},,,{limit},qfq"
     data = http_json(url).get("data")
     node = (data.get(symbol) or {}) if isinstance(data, dict) else {}
     rows = repair_adjustment.tencent_history_rows(node, period, adjusted=True)
@@ -877,9 +925,44 @@ def restore_latest_snapshot(repo: str, token: str) -> int:
     return count
 
 
+def close_quality_problems(quality: dict, required_trade_date: date | None = None,
+                           min_coverage: float = MIN_CLOSED_COVERAGE,
+                           require_index_fresh: bool = True) -> list[str]:
+    """Explain why a snapshot is not a fresh, sufficiently covered close."""
+    problems = []
+    closed = quality.get("closedDaily") or {}
+    trade_date = closed.get("tradeDate")
+    if not trade_date:
+        return ["snapshot has no verified closed daily trade date"]
+    target = required_trade_date or date.fromisoformat(trade_date)
+    if trade_date < target.isoformat():
+        problems.append(f"latest verified close is {trade_date}; expected {target}")
+    expected = int(closed.get("expected") or 0)
+    ready = int(closed.get("ready") or 0)
+    if expected <= 0:
+        problems.append("closed daily coverage has no expected universe")
+    elif ready / expected < min_coverage:
+        problems.append(
+            f"closed daily coverage {ready}/{expected} ({ready / expected:.1%}) "
+            f"below {min_coverage:.1%}"
+        )
+    index_series = (((quality.get("coverage") or {}).get("assets") or {})
+                    .get("index") or {}).get("series") or []
+    index_days = {item.get("name", "").split(".")[0]: item.get("last") for item in index_series
+                  if item.get("name", "").endswith(".day.json.gz")}
+    for symbol in policy.REQUIRED_INDEXES:
+        last = index_days.get(symbol) or ""
+        if not last:
+            problems.append(f"required index {symbol} has no verified daily series")
+        elif require_index_fresh and last < target.isoformat():
+            problems.append(f"required index {symbol} daily is stale: {last} < {target}")
+    return problems
+
+
 def ensure_publish_ready(snapshot: Path, changed_series: int, required_trade_date: date | None,
-                         require_closed: bool = False) -> str | None:
-    if not changed_series:
+                         require_closed: bool = False, min_coverage: float = MIN_CLOSED_COVERAGE,
+                         allow_no_changes: bool = False, require_index_fresh: bool = True) -> str | None:
+    if not changed_series and not allow_no_changes:
         raise RuntimeError("No validated market series improved; prior Release retained")
     if not required_trade_date and not require_closed:
         return None
@@ -888,6 +971,10 @@ def ensure_publish_ready(snapshot: Path, changed_series: int, required_trade_dat
     market_date = quality.get("closedDaily", {}).get("tradeDate") if require_closed else quality.get("marketDate")
     if not market_date or (required_trade_date and date.fromisoformat(market_date) < required_trade_date):
         raise RuntimeError(f"Latest verified daily data is {market_date}; expected {required_trade_date}; prior Release retained")
+    if require_closed:
+        problems = close_quality_problems(quality, required_trade_date, min_coverage, require_index_fresh)
+        if problems:
+            raise RuntimeError("; ".join(problems) + "; prior Release retained")
     return market_date if require_closed else None
 
 
@@ -933,6 +1020,7 @@ def ingest_tdx_daily(cache_dir: str):
     """Restore raw index histories only. Stock qfq still requires a complete verified factor chain."""
     directory = Path(cache_dir)
     imported = []
+    changed = 0
     for market in ('sh','sz','bj'):
         wanted = {s for s in policy.REQUIRED_INDEXES if s.startswith(market)}
         try:
@@ -948,13 +1036,15 @@ def ingest_tdx_daily(cache_dir: str):
                     raise ValueError('TDX package is older than active history; refuse rollback')
                 # Explicit authoritative rebuild: keep replaced history recoverable.
                 if existing and existing.get('bars') != bars: QUARANTINED_HISTORY[(symbol,'day')] = existing
+                changed += int(existing.get('bars') != bars)
                 save_cache(symbol,'day',bars,backfilled=True)
                 save_cache(symbol,'week',derive_week_bars(bars))
                 save_cache(symbol,'month',derive_month_bars(bars))
                 imported.append(symbol)
         except Exception as exc:
             print(f'TDX {market} index baseline unavailable: {exc}; keep previous verified history',flush=True)
-    return imported
+    print(f"TDX index baseline: {len(imported)} series imported, {changed} changed", flush=True)
+    return changed
 
 
 def load_futures_universe() -> list[dict]:
@@ -1051,7 +1141,17 @@ def main() -> int:
     ap.add_argument("--backfill-days", type=int, default=0,
                     help="历史回填模式：为 N 只最早日线仍不全的股票向上市首日翻页补齐（0 关闭）")
     ap.add_argument("--skip-daily-weekly", action="store_true", help="批量补分钟线时跳过日线/周线")
+    ap.add_argument("--skip-day", action="store_true", help="跳过日线/周线刷新和 TDX 指数灌入（可与期货/分钟线组合）")
+    ap.add_argument("--skip-m30", action="store_true", help="不刷新任何 30 分钟线（收盘快链路专用）")
     ap.add_argument("--skip-futures", action="store_true", help="保留快照中的期货缓存，优先发布收盘日线与分钟线")
+    ap.add_argument("--fresh-only", action="store_true",
+                    help="收盘快链路：日线直接用腾讯新端点拉最新窗口，不先请求东财全历史")
+    ap.add_argument("--allow-no-changes", action="store_true",
+                    help="备用/盘中班次没有新增数据时正常退出，不把无变化当成失败")
+    ap.add_argument("--min-close-coverage", type=float, default=MIN_CLOSED_COVERAGE,
+                    help="收盘发布门槛：closedDaily.ready/expected 的最低比例")
+    ap.add_argument("--allow-stale-indexes", action="store_true",
+                    help="收盘快链路允许指数沿用上一交易日（TDX 官网包约 17:30 后才更新，维护任务再补齐）")
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--delay", type=float, default=0.6, help="每个行情请求前的秒数间隔")
     ap.add_argument("--keep", type=int, default=7)
@@ -1061,17 +1161,35 @@ def main() -> int:
                     help="进程级死线（小时，从进程启动算起）：到点放弃剩余任务并照常发布快照")
     ap.add_argument("--tdx-cache-dir", type=str, default="",
                     help="tdx 官网日线包缓存目录（Actions cache 复用，免每班重下）")
+    ap.add_argument("--tdx-index-only", action="store_true",
+                    help="只从 TDX 官网包更新必备指数（收盘后 TDX 更新较晚，单独补）")
     ap.add_argument("--require-closed-market-date", action="store_true",
                     help="Validate the requested trading date against settled daily bars")
     args = ap.parse_args()
+    if args.skip_daily_weekly:
+        # 兼容旧调用：跳过日线的班次也不应顺带刷新期货。
+        args.skip_day = True
+        args.skip_futures = True
     if args.repair_m30_only:
         if args.all_m30 or args.backfill_days:
             ap.error("--repair-m30-only cannot be combined with --all-m30 or daily backfill")
         args.all_a_shares = args.skip_daily_weekly = True
-    global REQUEST_DELAY
+        args.skip_day = args.skip_futures = True
+    if args.skip_m30 and args.all_m30:
+        ap.error("--skip-m30 cannot be combined with --all-m30")
+    if args.tdx_index_only:
+        if not args.tdx_cache_dir:
+            ap.error("--tdx-index-only requires --tdx-cache-dir")
+        args.skip_day = args.skip_m30 = args.skip_futures = True
+        args.backfill_days = 0
+    global REQUEST_DELAY, FRESH_ONLY, ALLOW_NO_CHANGES
     REQUEST_DELAY = max(0.0, args.delay)
+    FRESH_ONLY = bool(args.fresh_only)
+    ALLOW_NO_CHANGES = bool(args.allow_no_changes)
     if args.batch_index < 0 or args.batch_size <= 0:
         raise RuntimeError("batch-index 必须 >= 0，batch-size 必须 > 0")
+    if args.fresh_only:
+        probe_tencent_kline()
     token, repo = os.environ.get("GITHUB_TOKEN", ""), os.environ.get("SNAPSHOT_REPO", "")
     restored = 0
     if token and repo:
@@ -1113,18 +1231,20 @@ def main() -> int:
     # m30 自愈补缺：快照本身就是进度——恢复后缺哪个文件补哪个，另外按 updatedAt
     # 最旧优先刷新配额。dayback 模式则为存量日线向上市首日翻页回填。
     # 快照文件即进度，无需游标/cache 跨运行透传。
-    if args.tdx_cache_dir and not args.skip_daily_weekly:
-        ingest_tdx_daily(args.tdx_cache_dir)
+    improved = 0
+    if args.tdx_cache_dir:
+        improved += ingest_tdx_daily(args.tdx_cache_dir)
     day_jobs: list[tuple[str, str, int]] = []
     m30_jobs: list[tuple[str, str, int]] = []
     backfill_jobs: list[str] = []
-    if not args.skip_daily_weekly:
+    if not args.skip_day:
         # 缺失优先：快照里没有 day 文件的排最前（死线截断时优先补齐缺口），
         # 其余按 universe 顺序每天刷新（更新最新 K 线 + 复权因子）
         day_existing = {p.name.split(".")[0] for p in CACHE.glob("*.day.json.gz")}
         day_missing = [s for s in universe if s not in day_existing]
         day_order = sorted(universe, key=lambda s: (s not in watched_set, load_cache_meta(s,"day").get("updatedAt",0)))
         day_jobs = [(s, "day", PERIODS["day"][1]) for s in day_order
+                    if not (FRESH_ONLY and policy.asset_class(s) == "index")
                     if load_cache_meta(s,'day').get('adjustment',{}).get('source') != 'tdx' or policy.asset_class(s) != 'index']
         if day_missing:
             print(f"day first-pass: {len(day_missing)} missing pushed to front", flush=True)
@@ -1151,18 +1271,19 @@ def main() -> int:
         minute_attempts = json.loads(attempt_path.read_text())
     except (OSError, ValueError):
         minute_attempts = {}
-    if args.all_m30:
-        start = args.batch_index * args.batch_size
-        m30_batch = universe[start:start + args.batch_size]
-        if not m30_batch:
-            raise RuntimeError(f"batch-index {args.batch_index} 超出范围（共 {len(universe)} 只股票）")
-        print(f"m30 batch {args.batch_index}: {start}-{start + len(m30_batch) - 1} / {len(universe)}", flush=True)
-        m30_jobs = [(s, "m30", PERIODS["m30"][1]) for s in m30_batch]
-    else:
-        quota = args.m30_refresh if restored or args.repair_m30_only else 0
-        candidates = schedule_m30(universe, watched_set, quota, minute_attempts, repair_only=args.repair_m30_only)
-        m30_jobs = [(s, "m30", PERIODS["m30"][1]) for s in candidates]
-        print(f"m30 scheduled {len(candidates)} symbols including watched series", flush=True)
+    if not args.skip_m30:
+        if args.all_m30:
+            start = args.batch_index * args.batch_size
+            m30_batch = universe[start:start + args.batch_size]
+            if not m30_batch:
+                raise RuntimeError(f"batch-index {args.batch_index} 超出范围（共 {len(universe)} 只股票）")
+            print(f"m30 batch {args.batch_index}: {start}-{start + len(m30_batch) - 1} / {len(universe)}", flush=True)
+            m30_jobs = [(s, "m30", PERIODS["m30"][1]) for s in m30_batch]
+        else:
+            quota = args.m30_refresh if restored or args.repair_m30_only else 0
+            candidates = schedule_m30(universe, watched_set, quota, minute_attempts, repair_only=args.repair_m30_only)
+            m30_jobs = [(s, "m30", PERIODS["m30"][1]) for s in candidates]
+            print(f"m30 scheduled {len(candidates)} symbols including watched series", flush=True)
     # Directly refresh the watched minute series, then interleave the wider pool.
     watched_minutes = [job for job in m30_jobs if job[0] in watched_set]
     background_minutes = [job for job in m30_jobs if job[0] not in watched_set]
@@ -1178,7 +1299,8 @@ def main() -> int:
         if args.repair_m30_only:
             print("No missing or quarantined equity m30 series scheduled; prior Release retained", flush=True)
             return 0
-        raise RuntimeError("没有待执行任务")
+        if not args.tdx_index_only:
+            raise RuntimeError("没有待执行任务")
     workers = max(1, min(args.workers, 4))
     # 死线守卫：从进程启动时刻起算（PROCESS_STARTED，模块加载即起表），
     # 覆盖快照恢复/tdx 下载灌底座等前置阶段的耗时。到点放弃剩余任务
@@ -1196,7 +1318,6 @@ def main() -> int:
         futures = {pool.submit(run_job, s, k, lim): (s, k) for s, k, lim in jobs}
         failures = []
         aborted = 0
-        improved = 0
         for i, fut in enumerate(as_completed(futures), 1):
             s, k = futures[fut]
             if time.monotonic() > deadline:
@@ -1251,7 +1372,7 @@ def main() -> int:
     attempt_temp.replace(attempt_path)
     if failures:
         print(f"completed with {len(failures)}/{len(jobs)} failed requests", file=sys.stderr)
-    if not args.skip_daily_weekly and not args.skip_futures and time.monotonic() < deadline:
+    if not args.skip_futures and time.monotonic() < deadline:
         fok, ffail, fchanged = ingest_futures(deadline)
         improved += fchanged
         print(f"futures ingested: {fok}, failed: {ffail}, changed series: {fchanged}", flush=True)
@@ -1262,10 +1383,17 @@ def main() -> int:
     digest = pack_snapshot(out)
     print(f"snapshot={out} sha256={digest} bytes={out.stat().st_size} changed_series={improved}")
     if token and repo:
+        if not improved and ALLOW_NO_CHANGES and failures:
+            raise RuntimeError(
+                f"No validated market series improved and {len(failures)} requests failed; prior Release retained")
         close_date = ensure_publish_ready(
-            out, improved, args.require_market_date, args.require_closed_market_date or args.repair_m30_only
+            out, improved, args.require_market_date, args.require_closed_market_date or args.repair_m30_only,
+            args.min_close_coverage, ALLOW_NO_CHANGES, not args.allow_stale_indexes
         )
-        publish(out, repo, token, args.keep, close_date)
+        if improved:
+            publish(out, repo, token, args.keep, close_date)
+        else:
+            print("No validated market series improved; prior Release retained", flush=True)
     else:
         print("GITHUB_TOKEN/SNAPSHOT_REPO not set; snapshot built locally only")
     return 0

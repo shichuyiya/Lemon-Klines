@@ -1,7 +1,7 @@
 name: Retry failed snapshot once
 on:
   workflow_run:
-    workflows: ['K-line snapshot', 'Repair price adjustment']
+    workflows: ['K-line snapshot', 'Repair price adjustment', 'Close daily snapshot']
     types: [completed]
 permissions:
   actions: write

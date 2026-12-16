@@ -1,0 +1,67 @@
+name: Index close snapshot
+
+# The official TDX daily ZIP is published around 17:30 Beijing time, after the
+# 15:20 stock-close batch.  This short secondary job updates the five required
+# indexes after the ZIP is available and republishes the same close-day asset.
+
+on:
+  schedule:
+    - cron: '0 11 * * 1-5'    # 北京时间 19:00
+    - cron: '45 11 * * 1-5'   # 北京时间 19:45，备用
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kline-index-close
+  cancel-in-progress: false
+
+jobs:
+  index_close:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check whether the snapshot already has fresh indexes
+        id: freshness
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          if python3 scripts/snapshot_status.py --repo "$REPO" --min-coverage 0.98; then
+            echo "fresh=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "fresh=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Test adjustment and publication validation
+        if: steps.freshness.outputs.fresh != 'true'
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Refresh official index close
+        if: steps.freshness.outputs.fresh != 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SNAPSHOT_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          read -r market_day market_time <<< "$(TZ=Asia/Shanghai date '+%F %H:%M')"
+          close_day=$(PYTHONPATH=scripts python3 -c '
+          import sys
+          from datetime import datetime
+          from kline_snapshot import MARKET_TZ, latest_weekday_close
+          local = datetime.fromisoformat("T".join(sys.argv[1:])).replace(tzinfo=MARKET_TZ)
+          print(latest_weekday_close(local))' "$market_day" "$market_time")
+          echo "close_day=$close_day"
+          python3 scripts/kline_snapshot.py --all-a-shares --tdx-index-only \
+            --tdx-cache-dir .tdx-daily \
+            --require-market-date "$close_day" --require-closed-market-date \
+            --min-close-coverage 0.98 --max-hours 0.5
+      - name: Keep index coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: index-close-quality-${{ github.run_id }}
+          path: snapshot-quality.json
+          if-no-files-found: ignore
+          retention-days: 14

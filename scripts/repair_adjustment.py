@@ -2,7 +2,7 @@
 """Rebuild complete adjusted histories from one provider. Never scale raw history by one anchor.
 All replacements are atomic and backed up. Failed/incomplete histories remain untouched and are reported.
 """
-import argparse, concurrent.futures, gzip, json, math, os, subprocess, threading, time, urllib.request
+import argparse, concurrent.futures, gzip, json, math, os, re, subprocess, threading, time, urllib.request
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +13,12 @@ EM_DISABLED_UNTIL=0.0
 EM_LOCK=threading.Lock()
 FIELDS=('open','high','low','close')
 KLT={'day':101,'week':102,'month':103,'m60':60,'m30':30,'m15':15,'m5':5,'m1':1}
+TENCENT_APP_BASES=(
+    'https://proxy.finance.qq.com/ifzqgtimg/appstock/app',
+    'https://web.ifzq.gtimg.cn/appstock/app',
+    'https://ifzq.gtimg.cn/appstock/app',
+)
+UA='Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lemon-Light-kline-backfill/1.1'
 
 def valid(b):
     return (all(isinstance(b.get(k),(int,float)) and math.isfinite(b[k]) for k in FIELDS)
@@ -58,15 +64,46 @@ def tencent_history_rows(node, period, adjusted):
     return rows
 
 
+def tencent_page(symbol, period='day', adjusted=True, limit=640, end=''):
+    """One Tencent K-line page from any working host/path pair.
+
+    Tencent retired ``fqkline/get`` behind a WAF (HTTP 501) in December 2026.
+    ``newfqkline/get`` is the current endpoint and works on all three official
+    hosts.  HTTP/JSON failures move to the next host; a well-formed response
+    with a missing adjustment key is a data-contract error and must be raised
+    immediately (never silently turn raw prices into qfq).
+    """
+    last = None
+    for base in TENCENT_APP_BASES:
+        for endpoint in ('newfqkline/get', 'fqkline/get'):
+            url = f'{base}/{endpoint}?param={symbol},{period},,{end},{limit},{"qfq" if adjusted else ""}'
+            try:
+                response = subprocess.run([
+                    'curl', '--ipv4', '--fail-with-body', '--silent', '--show-error', '--location',
+                    '--connect-timeout', '10', '--max-time', '20', '-A', UA,
+                    '-e', 'https://gu.qq.com/', url,
+                ], capture_output=True, text=True, timeout=35, check=True)
+                text = response.stdout.strip()
+                if not text:
+                    raise ValueError('empty Tencent response')
+                try:
+                    payload = json.loads(text)
+                except json.JSONDecodeError:
+                    payload = json.loads(re.sub(r'^[^=]+=', '', text, count=1).rstrip().rstrip(';'))
+            except Exception as exc:
+                last = exc
+                continue
+            node = (payload.get('data') or {}).get(symbol) or {}
+            return tencent_history_rows(node, period, adjusted)
+    raise RuntimeError(f'tencent request failed on all hosts: {last}')
+
+
 def tencent_full(symbol, adjusted=True):
     """Single-provider full history; Tencent fallback pages overlap and must agree."""
     all_bars={};end='';oldest=None
     for page_no in range(80):
         if DEADLINE and time.monotonic()>=DEADLINE:raise TimeoutError('repair pagination budget reached')
-        url=f'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={symbol},day,,{end},640,{"qfq" if adjusted else ""}'
-        response=subprocess.run(['curl','-fsSL','--retry','2','--max-time','15',url],capture_output=True,text=True,timeout=60,check=True)
-        node=(json.loads(response.stdout).get('data') or {}).get(symbol) or {}
-        rows=tencent_history_rows(node,'day',adjusted)
+        rows=tencent_page(symbol,'day',adjusted,640,end)
         page=[]
         for r in rows:
             b=dict(date=r[0],open=float(r[1]),close=float(r[2]),high=float(r[3]),low=float(r[4]),volume=float(r[5]),amount=0,priceSource='tencent-qfq' if adjusted else 'tencent-raw')

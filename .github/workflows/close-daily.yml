@@ -1,0 +1,133 @@
+name: Close daily snapshot
+
+# Critical path: after the A-share close, refresh only the all-market daily
+# window (plus week/month derived locally and official index close), then
+# publish.  History repair, m30 rotation and futures live in other workflows so
+# they can never delay or starve this job.
+
+on:
+  schedule:
+    - cron: '20 7 * * 1-5'   # 北京时间 15:20，收盘主班次
+    - cron: '55 7 * * 1-5'   # 北京时间 15:55，主班次失败/延迟时的备用班次
+  workflow_dispatch:
+    inputs:
+      require_date:
+        description: '覆盖目标收盘日 YYYY-MM-DD（留空自动计算最近已收盘交易日）'
+        required: false
+        default: ''
+        type: string
+      min_coverage:
+        description: 'closedDaily ready/expected 最低覆盖比例'
+        required: false
+        default: '0.98'
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kline-close
+  cancel-in-progress: false
+
+jobs:
+  close_daily:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check whether the latest snapshot is already fresh
+        id: freshness
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          MIN_COVERAGE: ${{ inputs.min_coverage || '0.98' }}
+          REQUIRE_DATE: ${{ inputs.require_date }}
+        shell: bash
+        run: |
+          args=(--repo "$REPO" --min-coverage "$MIN_COVERAGE" --allow-stale-indexes)
+          if [[ -n "$REQUIRE_DATE" ]]; then args+=(--expected-date "$REQUIRE_DATE"); fi
+          if python3 scripts/snapshot_status.py "${args[@]}"; then
+            echo "fresh=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "fresh=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Test adjustment and publication validation
+        if: steps.freshness.outputs.fresh != 'true'
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Build and publish close snapshot
+        if: steps.freshness.outputs.fresh != 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SNAPSHOT_REPO: ${{ github.repository }}
+          MIN_COVERAGE: ${{ inputs.min_coverage || '0.98' }}
+          REQUIRE_DATE: ${{ inputs.require_date }}
+        shell: bash
+        run: |
+          read -r market_day market_time <<< "$(TZ=Asia/Shanghai date '+%F %H:%M')"
+          if [[ -n "$REQUIRE_DATE" ]]; then
+            close_day="$REQUIRE_DATE"
+          else
+            close_day=$(PYTHONPATH=scripts python3 -c '
+          import sys
+          from datetime import datetime
+          from kline_snapshot import MARKET_TZ, latest_weekday_close
+          local = datetime.fromisoformat("T".join(sys.argv[1:])).replace(tzinfo=MARKET_TZ)
+          print(latest_weekday_close(local))' "$market_day" "$market_time")
+          fi
+          echo "close_day=$close_day"
+          python3 scripts/kline_snapshot.py --all-a-shares --fresh-only --skip-m30 --skip-futures \
+            --backfill-days 0 --allow-stale-indexes \
+            --require-market-date "$close_day" --require-closed-market-date \
+            --min-close-coverage "$MIN_COVERAGE" \
+            --workers 4 --delay 0.35 --keep 7 --max-hours 0.75
+      - name: Keep close coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: close-quality-${{ github.run_id }}
+          path: snapshot-quality.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  close_minute:
+    needs: close_daily
+    if: ${{ needs.close_daily.result == 'success' || needs.close_daily.result == 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test adjustment and publication validation
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Refresh final watchlist 30-minute bars after the daily close
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SNAPSHOT_REPO: ${{ github.repository }}
+          MIN_COVERAGE: ${{ inputs.min_coverage || '0.98' }}
+          REQUIRE_DATE: ${{ inputs.require_date }}
+        shell: bash
+        run: |
+          read -r market_day market_time <<< "$(TZ=Asia/Shanghai date '+%F %H:%M')"
+          if [[ -n "$REQUIRE_DATE" ]]; then
+            close_day="$REQUIRE_DATE"
+          else
+            close_day=$(PYTHONPATH=scripts python3 -c '
+          import sys
+          from datetime import datetime
+          from kline_snapshot import MARKET_TZ, latest_weekday_close
+          local = datetime.fromisoformat("T".join(sys.argv[1:])).replace(tzinfo=MARKET_TZ)
+          print(latest_weekday_close(local))' "$market_day" "$market_time")
+          fi
+          echo "close_day=$close_day"
+          python3 scripts/kline_snapshot.py --skip-day --skip-futures --backfill-days 0 \
+            --m30-refresh 0 --allow-no-changes --allow-stale-indexes \
+            --require-market-date "$close_day" --require-closed-market-date \
+            --min-close-coverage "$MIN_COVERAGE" \
+            --workers 2 --delay 0.8 --keep 7 --max-hours 0.4
+      - name: Keep close coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: close-minute-quality-${{ github.run_id }}
+          path: snapshot-quality.json
+          if-no-files-found: ignore
+          retention-days: 14

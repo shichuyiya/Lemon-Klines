@@ -53,14 +53,19 @@ jobs:
           PYTHONPATH=scripts python3 - <<'PY'
           import json, os
           from pathlib import Path
-          from kline_snapshot import pack_snapshot, publish
+          from kline_snapshot import ensure_publish_ready, latest_weekday_close, pack_snapshot, publish
           report = Path('repair-report.json')
           rows = json.loads(report.read_text()) if report.exists() else []
           if not any(r.get('changed') for r in rows):
               raise RuntimeError('No verified history repaired; prior Release retained')
           snapshot = Path('kline-snapshot.ksnap')
+          changes = sum(bool(r.get('changed')) for r in rows)
           print(pack_snapshot(snapshot))
-          publish(snapshot, os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_TOKEN'], 7)
+          from datetime import datetime, timezone
+          trade_date = ensure_publish_ready(
+              snapshot, changes, latest_weekday_close(datetime.now(timezone.utc)), True, 0.98
+          )
+          publish(snapshot, os.environ['GITHUB_REPOSITORY'], os.environ['GITHUB_TOKEN'], 7, trade_date)
           PY
       - name: Keep audit and recoverable source data
         if: always()

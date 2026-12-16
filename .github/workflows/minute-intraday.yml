@@ -1,0 +1,42 @@
+name: Intraday minute snapshot
+
+# Light midday refresh for watched symbols and tracked funds.  It never runs
+# the daily endpoint and cannot compete with the close pipeline.
+
+on:
+  schedule:
+    - cron: '35 3 * * 1-5'   # 北京时间 11:35
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kline-minute-intraday
+  cancel-in-progress: false
+
+jobs:
+  intraday:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test adjustment and publication validation
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Refresh watched 30-minute series
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SNAPSHOT_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          python3 scripts/kline_snapshot.py --skip-day --skip-futures --backfill-days 0 \
+            --m30-refresh 0 --allow-no-changes \
+            --workers 2 --delay 0.8 --keep 7 --max-hours 0.5
+      - name: Keep minute coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: intraday-quality-${{ github.run_id }}
+          path: snapshot-quality.json
+          if-no-files-found: ignore
+          retention-days: 14

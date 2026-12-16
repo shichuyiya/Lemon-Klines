@@ -1,0 +1,74 @@
+name: Snapshot maintenance
+
+# Background lane: history backfill, full-market m30 rotation and futures.
+# Runs well after the close window and has its own concurrency group, so it can
+# take hours without delaying the close snapshot.
+
+on:
+  schedule:
+    - cron: '30 12 * * 1-5'   # 北京时间 20:30，指数收盘任务之后
+    - cron: '0 2 * * 0'       # 北京时间周日 10:00，周末补历史
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kline-maintenance
+  cancel-in-progress: false
+
+jobs:
+  maintenance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore completed progress from prior runs
+        uses: actions/cache/restore@v4
+        with:
+          path: .kline-cache
+          key: kline-progress-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            kline-progress-
+      - name: Test adjustment and publication validation
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Backfill history, rotate m30 and ingest futures
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SNAPSHOT_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          read -r market_day market_time <<< "$(TZ=Asia/Shanghai date '+%F %H:%M')"
+          close_day=$(PYTHONPATH=scripts python3 -c '
+          import sys
+          from datetime import datetime
+          from kline_snapshot import MARKET_TZ, latest_weekday_close
+          local = datetime.fromisoformat("T".join(sys.argv[1:])).replace(tzinfo=MARKET_TZ)
+          print(latest_weekday_close(local))' "$market_day" "$market_time")
+          echo "close_day=$close_day"
+          python3 scripts/kline_snapshot.py --all-a-shares --skip-day \
+            --backfill-days 150 --m30-refresh 200 --allow-no-changes --allow-stale-indexes \
+            --require-market-date "$close_day" --require-closed-market-date \
+            --min-close-coverage 0.98 \
+            --workers 2 --delay 0.8 --keep 7 --max-hours 3.75
+      - name: Keep freshness and history coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: maintenance-quality-${{ github.run_id }}
+          path: snapshot-quality.json
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Save completed progress
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .kline-cache
+          key: kline-progress-${{ github.run_id }}-${{ github.run_attempt }}
+
+  equity_minute_recovery:
+    needs: maintenance
+    if: ${{ needs.maintenance.result == 'success' }}
+    uses: ./.github/workflows/equity-minute-recovery.yml
+    with:
+      snapshot_lock_held: true
