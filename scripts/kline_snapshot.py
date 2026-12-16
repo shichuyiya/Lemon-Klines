@@ -1026,7 +1026,11 @@ def ingest_tdx_daily(cache_dir: str):
         try:
             path = directory/f'{market}lday.zip'
             histories = tdxlday.parse_lday_zip(path,market,symbols=wanted) if path.exists() else tdxlday.fetch_index_histories(market,wanted)
-            for symbol in sorted(wanted):
+        except Exception as exc:
+            print(f'TDX {market} index baseline unavailable: {exc}; keep previous verified history',flush=True)
+            continue
+        for symbol in sorted(wanted):
+            try:
                 bars = [{**b,'priceSource':'tdx-raw'} for b in histories.get(symbol,[])]
                 if not bars: continue
                 candidate = dict(symbol=symbol,tf='day',bars=bars,instrument=policy.instrument_for(symbol),adjustment=dict(schema=3,source='tdx',mode='raw'))
@@ -1041,8 +1045,8 @@ def ingest_tdx_daily(cache_dir: str):
                 save_cache(symbol,'week',derive_week_bars(bars))
                 save_cache(symbol,'month',derive_month_bars(bars))
                 imported.append(symbol)
-        except Exception as exc:
-            print(f'TDX {market} index baseline unavailable: {exc}; keep previous verified history',flush=True)
+            except Exception as exc:
+                print(f'TDX index {symbol} unavailable: {exc}; keep previous verified history',flush=True)
     print(f"TDX index baseline: {len(imported)} series imported, {changed} changed", flush=True)
     return changed
 

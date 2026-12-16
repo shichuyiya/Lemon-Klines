@@ -97,6 +97,19 @@ class PolicyTests(unittest.TestCase):
             scheduled = snapshot.schedule_m30(symbols, {"sz000938", "sz300059"}, 2, {"sz000001": 10})
         self.assertEqual(scheduled, ["sz000938", "sz300059", "sz000002", "sz000003"])
 
+    def test_bad_tdx_index_does_not_block_other_indexes(self):
+        bad = {"date": "2026-12-16", "open": 10, "high": 11, "low": 12, "close": 10, "amount": 0, "volume": 0}
+        good = {"date": "2026-12-16", "open": 10, "high": 11, "low": 9, "close": 10, "amount": 0, "volume": 0}
+        def histories(market, wanted):
+            return ({'sh000001': [bad], 'sh000688': [good]} if market == 'sh' else {})
+        with tempfile.TemporaryDirectory() as d, patch.object(snapshot, 'CACHE', Path(d)), \
+             patch.object(snapshot, 'load_cache_meta', return_value={}), \
+             patch.object(snapshot.tdxlday, 'fetch_index_histories', side_effect=histories):
+            changed = snapshot.ingest_tdx_daily(d)
+            self.assertEqual(changed, 1)
+            self.assertTrue((Path(d) / 'sh000688.day.json.gz').exists())
+            self.assertFalse((Path(d) / 'sh000001.day.json.gz').exists())
+
     def test_m30_rechecks_stale_adjusted_daily_reference_before_verifying(self):
         symbol = "sz000938"
         raw = [["20261208"+time.replace(":",""),10,11,12,9,100] for time in snapshot.M30_CLOSES]
