@@ -1,0 +1,82 @@
+name: TDX raw close
+on:
+  schedule:
+    - cron: '45 10,13 * * 1-5' # 18:45 and 21:45 Shanghai, after the corporate-action archive
+  workflow_dispatch:
+    inputs:
+      trade_date:
+        description: '指定收盘日 YYYY-MM-DD，留空自动选择最近已收盘工作日'
+        type: string
+        required: false
+permissions:
+  contents: write
+concurrency:
+  group: tdx-raw-close
+  cancel-in-progress: false
+
+jobs:
+  raw:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Determine the close and skip completed scheduled retries
+        id: close
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ inputs.trade_date }}
+        run: |
+          day=$(PYTHONPATH=scripts python - <<'PY'
+          import os
+          from datetime import date, datetime, timezone
+          from kline_snapshot import latest_weekday_close
+          latest = latest_weekday_close(datetime.now(timezone.utc))
+          day = date.fromisoformat(os.environ['REQUESTED']) if os.getenv('REQUESTED') else latest
+          if day > latest or day.weekday() >= 5:
+              raise ValueError('Expected a completed close')
+          print(day)
+          PY
+          )
+          echo "day=$day" >> "$GITHUB_OUTPUT"
+          echo "stamp=${day//-/}" >> "$GITHUB_OUTPUT"
+          gh release view kline-snapshot --json assets -q '.assets[].name' > published.txt
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]] && grep -Eq "^tdx-raw-${day//-/}-[0-9]+-[0-9]+[.]ksnap$" published.txt; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build and verify all traded closes
+        if: steps.close.outputs.skip != 'true'
+        env:
+          DAY: ${{ steps.close.outputs.day }}
+        run: |
+          python -m pip install pytdx==1.72 pandas
+          python -m unittest discover -s scripts -p 'test_*.py'
+          python scripts/tdx_raw.py --date "$DAY"
+      - name: Upload a new immutable asset alongside the legacy snapshot
+        if: steps.close.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAMP: ${{ steps.close.outputs.stamp }}
+        run: |
+          name="tdx-raw-$STAMP-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.ksnap"
+          mv "tdx-raw-$STAMP.ksnap" "$name"
+          gh release upload kline-snapshot "$name"
+          gh release view kline-snapshot --json assets > assets.json
+          python - <<'PY'
+          import json, re, subprocess
+          assets = [a for a in json.load(open("assets.json"))["assets"]
+                    if re.fullmatch(r"tdx-raw-\d{8}-\d+-\d+\.ksnap", a["name"])]
+          assets.sort(key=lambda a: (a["name"][8:16], a["createdAt"]), reverse=True)
+          for old in assets[7:]:
+              subprocess.run(["gh","release","delete-asset","kline-snapshot",old["name"],"--yes"],check=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tdx-raw-quality
+          path: tdx-raw-*.json
+          if-no-files-found: ignore
