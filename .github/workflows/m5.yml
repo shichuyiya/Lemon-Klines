@@ -1,0 +1,79 @@
+name: Verified minute packs
+on:
+  workflow_run:
+    workflows: ['TDX raw close']
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: '35 15 * * 1-5' # retry a delayed close
+    - cron: '35 19 * * *' # extend the historical window
+  workflow_dispatch:
+    inputs:
+      history:
+        type: boolean
+        default: false
+        description: '补齐最近 150 个交易日中缺失的历史批次'
+permissions:
+  contents: write
+concurrency:
+  group: verified-m5
+  cancel-in-progress: false
+jobs:
+  collect:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Select verified close
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HISTORY: ${{ inputs.history || github.event.schedule == '35 19 * * *' }}
+        run: |
+          gh release view kline-snapshot --json assets > assets.json
+          python - <<'PY'
+          import json, os, re
+          assets = json.load(open("assets.json"))["assets"]
+          raw = max((a for a in assets if re.fullmatch(r"tdx-raw-\d{8}-\d+-\d+\.ksnap",a["name"])),key=lambda a:(a["name"][8:16],a["createdAt"]))
+          names = [a["name"] for a in assets if re.fullmatch(r"m5-\d{8}-\d{8}-\d+-\d+\.lm5",a["name"])]
+          open("published.txt","w").write("\n".join(names))
+          if os.getenv("HISTORY") == "true" or not any(n[12:20]==raw["name"][8:16] for n in names):
+              with open(os.environ["GITHUB_OUTPUT"],"a") as f: print("asset="+raw["name"],file=f)
+          PY
+          if grep -q '^asset=' "$GITHUB_OUTPUT"; then
+            gh release download kline-snapshot -p "$(cut -d= -f2 "$GITHUB_OUTPUT")" -O base.ksnap
+          fi
+      - name: Collect and reconcile 5-minute bars
+        if: steps.base.outputs.asset != ''
+        env:
+          HISTORY: ${{ inputs.history || github.event.schedule == '35 19 * * *' }}
+        run: |
+          python -m pip install --only-binary=:all: tdxdata==0.2.14
+          python -m unittest discover -s scripts -p 'test_m5.py'
+          args=()
+          if [[ "$HISTORY" == true ]]; then args+=(--history); fi
+          python scripts/tdx_m5.py base.ksnap --published published.txt "${args[@]}"
+      - name: Publish independent minute packs
+        if: steps.base.outputs.asset != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          for f in m5-*.lm5; do
+            name="${f%.lm5}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.lm5"
+            mv "$f" "$name"
+            gh release upload kline-snapshot "$name"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m5-quality
+          path: m5-quality.json
+          if-no-files-found: ignore
+          retention-days: 14
