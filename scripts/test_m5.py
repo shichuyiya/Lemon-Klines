@@ -46,6 +46,9 @@ class MinuteTests(unittest.TestCase):
             path = Path(temp)/'pack.lm5'
             data = m.verified(self.rows,self.ref,'tdx')
             m.pack(path,[self.day],{'sh600519':{self.day:('tdx',data)}},[1])
+            days, records = m.restore_pack(path)
+            self.assertEqual(days,[self.day])
+            self.assertEqual(records["sh600519"][self.day],("tdx", data))
             with gzip.open(path,'rb') as f:
                 self.assertEqual(f.read(7),m.PACK)
                 header = json.loads(f.read(struct.unpack('<I',f.read(4))[0]))

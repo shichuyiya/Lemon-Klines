@@ -43,11 +43,17 @@ jobs:
           raw = max((a for a in assets if re.fullmatch(r"tdx-raw-\d{8}-\d+-\d+\.ksnap",a["name"])),key=lambda a:(a["name"][8:16],a["createdAt"]))
           names = [a["name"] for a in assets if re.fullmatch(r"m5-\d{8}-\d{8}-\d+-\d+\.lm5",a["name"])]
           open("published.txt","w").write("\n".join(names))
-          if os.getenv("HISTORY") == "true" or not any(n[12:20]==raw["name"][8:16] for n in names):
+          current = [a for a in assets if a["name"] in names and a["name"][12:20]==raw["name"][8:16]]
+          if current and os.getenv("HISTORY") != "true":
+              open("repair.txt","w").write(max(current,key=lambda a:a["createdAt"])["name"])
+          if raw:
               with open(os.environ["GITHUB_OUTPUT"],"a") as f: print("asset="+raw["name"],file=f)
           PY
           if grep -q '^asset=' "$GITHUB_OUTPUT"; then
             gh release download kline-snapshot -p "$(cut -d= -f2 "$GITHUB_OUTPUT")" -O base.ksnap
+          fi
+          if [[ -s repair.txt ]]; then
+            gh release download kline-snapshot -p "$(cat repair.txt)" -O prior.lm5
           fi
       - name: Collect and reconcile 5-minute bars
         if: steps.base.outputs.asset != ''
@@ -57,6 +63,7 @@ jobs:
           python -m pip install --only-binary=:all: tdxdata==0.2.14
           python -m unittest discover -s scripts -p 'test_m5.py'
           args=()
+          if [[ -f prior.lm5 ]]; then args+=(--repair prior.lm5); fi
           if [[ "$HISTORY" == true ]]; then args+=(--history); fi
           python scripts/tdx_m5.py base.ksnap --published published.txt "${args[@]}"
       - name: Publish independent minute packs
@@ -70,6 +77,18 @@ jobs:
             mv "$f" "$name"
             gh release upload kline-snapshot "$name"
           done
+      - name: Report missing sessions
+        if: always() && hashFiles('m5-quality.json') != ''
+        run: |
+          python - <<'PY'
+          import json,os
+          report=json.load(open('m5-quality.json'))
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as summary:
+              for day,r in sorted(report.items()):
+                  print(f"- {day}  {r['ready']}/{r['expected']}  {r['sources']}",file=summary)
+                  if r['failed']:
+                      print(f"::warning::{day} missing {len(r['failed'])} sessions. See m5-quality.json")
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -67,7 +67,7 @@ def read_history(archive: ZipFile, member: str, cutoff: str, price_divisor: int,
                  omitted: list[str] | None = None) -> list[dict]:
     bars = []
     last = ""
-    for stamp, opening, high, low, close, amount, volume, _ in DAY_STRUCT.iter_unpack(archive.read(member)):
+    for stamp, opening, high, low, close, amount, volume, flags in DAY_STRUCT.iter_unpack(archive.read(member)):
         session = compact_date(stamp)
         date.fromisoformat(session)
         if session <= last:
@@ -75,6 +75,12 @@ def read_history(archive: ZipFile, member: str, cutoff: str, price_divisor: int,
         last = session
         if session > cutoff:
             break
+        # When volume outgrows uint32 TDX stores lots and the odd shares separately.
+        if flags >> 16 == 0xC364:
+            remainder = flags & 0xFFFF
+            if remainder >= 100:
+                raise ValueError(f"Invalid TDX volume remainder in {member} on {session}")
+            volume = volume*100 + remainder
         if not volume and opening == high == low == close and amount == 0:
             continue
         if not 0 < low <= min(opening, close) <= max(opening, close) <= high or not math.isfinite(amount) or amount < 0:

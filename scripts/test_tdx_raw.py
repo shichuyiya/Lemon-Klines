@@ -43,6 +43,13 @@ class RawCloseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 raw.series(*args, {quote["date"]: dict(quote, close=.85)}, [])
 
+    def test_large_volume_lot_encoding(self):
+        with ZipFile(BytesIO(), "w") as z:
+            row = raw.DAY_STRUCT.pack(20261210, 800, 900, 800, 850, 6.2e9, 74506995, 0xc364004e)
+            z.writestr("sh588710.day", row)
+            bars = raw.read_history(z, "sh588710.day", "2026-12-10", 1000)
+            self.assertEqual(bars[0]["volume"], 7450699578)
+
     def test_daily_zip_includes_new_equities_and_excludes_zero_volume(self):
         buf = BytesIO()
         with ZipFile(buf, "w") as z:

@@ -131,7 +131,7 @@ def backup(symbol, source):
             for d,o,c,h,l,v,*_ in data["data"][symbol]["m5"]]
 
 
-def collect(symbol, refs, offset, local=None):
+def collect(symbol, refs, offset, local=None, window=1):
     valid, errors = {}, {}
     def try_source(source, fetch):
         needed = refs.keys() - valid.keys()
@@ -160,9 +160,9 @@ def collect(symbol, refs, offset, local=None):
     for attempt in range(2):
         if len(valid) == len(refs):
             break
-        try_source("tdx", lambda: from_tdx(symbol, start, min(800, 48*(len(refs)+3))))
+        try_source("tdx", lambda: from_tdx(symbol, start, 800 if offset or window>1 else 192))
         if attempt == 0 and start and len(valid) < len(refs):
-            start = max(0, start-48)
+            start = max(0, start-96)
     if offset < 20:
         for source in ("sina", "tencent"):
             try_source(source, lambda: backup(symbol, source))
@@ -221,10 +221,36 @@ def pack(path, days, sessions, counts):
                 out.write(sessions[sym][days[i]][1])
 
 
-def build(path, names, history, workers, vipdoc=None):
+def restore_pack(path):
+    with gzip.open(path, "rb") as f:
+        if f.read(7) != PACK:
+            raise ValueError("Unsupported minute pack")
+        size, = struct.unpack("<I", f.read(4))
+        if not 0 < size <= 4*1024*1024:
+            raise ValueError("Invalid minute header")
+        head = json.loads(f.read(size))
+        sessions = defaultdict(dict)
+        for symbol, slots in head['entries']:
+            for i, origin in slots:
+                day = head['days'][i]
+                blob = f.read(48 * ROW.size)
+                if len(blob) != 48 * ROW.size or day in sessions[symbol]:
+                    raise ValueError("Damaged minute archive")
+                sessions[symbol][day] = (origin, blob)
+        if f.read(1):
+            raise ValueError("Unexpected trailing minute data")
+    return head["days"], sessions
+
+
+def build(path, names, history, workers, vipdoc=None, repair=None):
     calendar = next(rows for s,rows in raw_series(path) if s == 'sh000001')
     days = [row[0] for row in calendar[-150:]]
     target = plan(days, names, history)
+    sessions = defaultdict(dict)
+    if not target and repair:
+        target, sessions = restore_pack(repair)
+        if not set(target) <= set(days):
+            raise ValueError("Retry window outside the daily baseline")
     if not target:
         print("No uncovered minute sessions in this lane")
         return
@@ -242,13 +268,18 @@ def build(path, names, history, workers, vipdoc=None):
     expected = [sum(d in r for r in jobs.values()) for d in target]
     report = {d:dict(expected=n, ready=0, sources={}, failed={}) for d,n in zip(target, expected)}
     print(f"Fetching {target[0]} through {target[-1]}, {len(jobs)} symbols, offset={offset}",flush=True)
-    sessions = {}
+    prior_count = sum(len(slots) for slots in sessions.values())
+    pending = {s:{d:r for d,r in refs.items() if d not in sessions[s]} for s,refs in jobs.items()}
+    if any(set(slots)-jobs.get(s,{}).keys() for s,slots in sessions.items()):
+        raise ValueError("Old pack no longer matches the daily universe")
     with ThreadPoolExecutor(max_workers=workers) as pool:
         def task(s):
-            return collect(s, jobs[s], offset, vipdoc)
+            if not pending[s]:
+                return s, {}, {}
+            return collect(s, pending[s], offset, vipdoc, len(target))
         for i,(symbol, valid, errors) in enumerate(pool.map(task, sorted(jobs)), 1):
-            sessions[symbol] = valid
-            for day,(source, _) in valid.items():
+            sessions[symbol].update(valid)
+            for day,(source, _) in sessions[symbol].items():
                 report[day]['ready'] += 1
                 sources = report[day]['sources']
                 sources[source] = sources.get(source, 0)+1
@@ -261,6 +292,9 @@ def build(path, names, history, workers, vipdoc=None):
         print(day,r['ready'],r['expected'],r['sources'],flush=True)
     if any(r["ready"] < .95 * r["expected"] for r in report.values()):
         raise ValueError("Minute input degraded. Keep the previous archive and retry.")
+    if sum(r["ready"] for r in report.values()) <= prior_count:
+        print("Previous pack retained: no additional verified sessions")
+        return
     pack(Path(f"m5-{target[0].replace('-', '')}-{target[-1].replace('-', '')}.lm5"),target,sessions,expected)
 
 
@@ -268,8 +302,9 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser()
     cli.add_argument("raw",type=Path)
     cli.add_argument("--published",type=Path,required=True)
+    cli.add_argument("--repair",type=Path)
     cli.add_argument("--history",action="store_true")
     cli.add_argument("--workers",type=int,default=6,choices=range(1,9))
     cli.add_argument("--vipdoc",type=Path)
     args = cli.parse_args()
-    build(args.raw, args.published.read_text().splitlines(), args.history, args.workers, args.vipdoc)
+    build(args.raw, args.published.read_text().splitlines(), args.history, args.workers, args.vipdoc, args.repair)
