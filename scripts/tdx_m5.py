@@ -17,6 +17,7 @@ import urllib.request
 from tdx_raw import MAGIC, encode, policy
 
 TIMES = [f"{v//60:02}:{v%60:02}" for t in (570, 780) for v in range(t+5, t+121, 5)]
+MINUTES = [f"{v//60:02}:{v%60:02}" for t in (570, 780) for v in range(t+1, t+121)]
 MARKETS = {"sz": 0, "sh": 1, "bj": 2}
 ROW = struct.Struct("<IIIIQd")
 LC5 = struct.Struct("<HHfffffII")
@@ -33,7 +34,18 @@ def verified(rows, ref, source):
         if not (0 < l <= min(o, c) <= max(o, c) <= h < 4000000 and 0 <= v < 2**53
                 and math.isfinite(a) and a >= 0):
             raise ValueError("invalid intraday quote")
-    prices = rows[0][1], max(r[2] for r in rows), min(r[3] for r in rows), rows[-1][4]
+    # TDX carries the last price through a delayed open. Keep all 48 original
+    # slots, but a flat, zero-turnover prefix contains no opening trade.
+    first = 0
+    if source in ("tdx", "lc5"):
+        for _, o, h, l, c, v, a in rows:
+            if v or a or not o == h == l == c == rows[0][1]:
+                break
+            first += 1
+    trades = rows[first:]
+    if not trades:
+        raise ValueError("no trades")
+    prices = trades[0][1], max(r[2] for r in trades), min(r[3] for r in trades), trades[-1][4]
     if any(round(x*1000) != round(y*1000) for x, y in zip(prices, ref[1:5])):
         raise ValueError("OHLC disagrees with TDX close")
     # TDX terminal minute volumes are rounded to lots. Some feeds count shares.
@@ -90,7 +102,7 @@ def connect():
         raise
 
 
-def from_tdx(symbol, start, count):
+def from_tdx(symbol, start, count, category=0):
     if time.monotonic() < getattr(LOCAL, "resume", 0):
         raise ConnectionError("TDX cooling down")
     try:
@@ -103,7 +115,7 @@ def from_tdx(symbol, start, count):
     LOCAL.connect_failures = 0
     try:
         time.sleep(.12)
-        bars = client.bars(0, symbol[2:], start, count, market=MARKETS[symbol[:2]])
+        bars = client.bars(category, symbol[2:], start, count, market=MARKETS[symbol[:2]])
         if not bars:
             raise ValueError("empty TDX response")
         return [(b["datetime"], b["open"], b["high"], b["low"], b["close"],
@@ -131,7 +143,28 @@ def backup(symbol, source):
             for d,o,c,h,l,v,*_ in data["data"][symbol]["m5"]]
 
 
-def collect(symbol, refs, offset, local=None, window=1):
+def aggregate_one_minute(rows, day):
+    """Require the whole session. Empty opening minutes must not set a traded OHLC."""
+    if len(rows) != 240 or any(r[0] != day + " " + t for r, t in zip(rows, MINUTES)):
+        raise ValueError("incomplete or misaligned one-minute session")
+    for _, o, h, l, c, v, a in rows:
+        if not (0 < l <= min(o,c) <= max(o,c) <= h < 4000000 and 0 <= v < 2**53
+                and math.isfinite(a) and a >= 0 and (v or a or o == l == h == c)):
+            raise ValueError("invalid one-minute record")
+    result = []
+    for i in range(0, 240, 5):
+        group = rows[i:i+5]
+        active = [r for r in group if r[5] or r[6]]
+        if not active and any(r[1] != group[0][1] for r in group):
+            raise ValueError("price moved without trades")
+        ticks = active or group
+        result.append((group[-1][0], ticks[0][1], max(r[2] for r in ticks),
+                       min(r[3] for r in ticks), ticks[-1][4],
+                       sum(r[5] for r in ticks), sum(r[6] for r in ticks)))
+    return result
+
+
+def collect(symbol, refs, offset, local=None, window=1, distances=None):
     valid, errors = {}, {}
     def try_source(source, fetch):
         needed = refs.keys() - valid.keys()
@@ -144,13 +177,13 @@ def collect(symbol, refs, offset, local=None, window=1):
                     batches[row[0][:10]].append(row)
         except Exception as exc:
             for d in needed:
-                errors[d] = source + ": " + type(exc).__name__
+                errors[d] = (errors.get(d, "") + " " + source + ": " + type(exc).__name__).strip()
             return
         for d in needed:
             try:
                 valid[d] = (source, verified(batches[d], refs[d], source))
             except ValueError as exc:
-                errors[d] = source + ": " + str(exc)
+                errors[d] = (errors.get(d, "") + " " + source + ": " + str(exc)).strip()
 
     if local:
         path = local / symbol[:2] / "fzline" / (symbol+".lc5")
@@ -163,6 +196,28 @@ def collect(symbol, refs, offset, local=None, window=1):
         try_source("tdx", lambda: from_tdx(symbol, start, 800 if offset or window>1 else 192))
         if attempt == 0 and start and len(valid) < len(refs):
             start = max(0, start-96)
+    # A stale first minute can contaminate the entire 09:35 candle. Only
+    # request a finer feed for a real OHLC conflict, never on a network outage.
+    conflicts = [d for d in refs if d not in valid and "tdx: OHLC" in errors.get(d, "")]
+    while conflicts:
+        day = max(conflicts)
+        distance = (distances or {}).get(day, offset)
+        try:
+            fine = from_tdx(symbol, max(0, 240*distance-30), 800, category=8)
+        except Exception as exc:
+            for d in conflicts:
+                errors[d] += " m1: " + type(exc).__name__
+            break
+        for d in conflicts.copy():
+            rows = [r for r in fine if r[0][:10] == d]
+            if d != day and len(rows) != 240:
+                continue
+            conflicts.remove(d)
+            try:
+                blob = verified(aggregate_one_minute(rows, d), refs[d], "tdx")
+                valid[d] = ("tdx", blob)
+            except ValueError as exc:
+                errors[d] += " m1: " + str(exc)
     if offset < 20:
         for source in ("sina", "tencent"):
             try_source(source, lambda: backup(symbol, source))
@@ -229,9 +284,15 @@ def restore_pack(path):
         if not 0 < size <= 4*1024*1024:
             raise ValueError("Invalid minute header")
         head = json.loads(f.read(size))
+        if head.get("rowBytes") != ROW.size or not 1 <= len(head["days"]) <= 12:
+            raise ValueError("Invalid minute layout")
         sessions = defaultdict(dict)
         for symbol, slots in head['entries']:
+            if not re.fullmatch(r"(sh|sz|bj)\d{6}",symbol) or symbol in sessions or not slots:
+                raise ValueError("Invalid minute member")
             for i, origin in slots:
+                if origin not in ("tdx", "lc5", "sina", "tencent") or not 0 <= i < len(head["days"]):
+                    raise ValueError("Invalid minute slot")
                 day = head['days'][i]
                 blob = f.read(48 * ROW.size)
                 if len(blob) != 48 * ROW.size or day in sessions[symbol]:
@@ -242,14 +303,20 @@ def restore_pack(path):
     return head["days"], sessions
 
 
-def build(path, names, history, workers, vipdoc=None, repair=None):
-    calendar = next(rows for s,rows in raw_series(path) if s == 'sh000001')
+def build(path, names, history, workers, vipdoc=None, repair=None, recent=None):
+    calendar = recent["sh000001"] if recent is not None else next(
+        rows for s,rows in raw_series(path) if s == 'sh000001')
     days = [row[0] for row in calendar[-150:]]
-    target = plan(days, names, history)
+    target = [] if recent is not None else plan(days, names, history)
     sessions = defaultdict(dict)
     if not target and repair:
         target, sessions = restore_pack(repair)
-        if not set(target) <= set(days):
+        baseline = [row[0] for row in calendar[-162:]]
+        if not 1 <= len(target) <= 12 or target != [d for d in baseline if target[0] <= d <= target[-1]]:
+            raise ValueError("Invalid or discontinuous repair window")
+        if recent is not None and repair.name[:20] != "m5-"+target[0].replace("-", "")+"-"+target[-1].replace("-", ""):
+            raise ValueError("Repair name disagrees with header")
+        if target[-1] not in days:
             raise ValueError("Retry window outside the daily baseline")
     if not target:
         print("No uncovered minute sessions in this lane")
@@ -257,12 +324,14 @@ def build(path, names, history, workers, vipdoc=None, repair=None):
     offset = len(days)-1-days.index(target[-1])
     selected = set(target)
     jobs = {}
-    for sym, rows in raw_series(path):
+    distances = {}
+    for sym, rows in (recent.items() if recent is not None else raw_series(path)):
         if policy.asset_class(sym) not in ("equity", "fund"):
             continue
-        refs = {r[0]:r for r in rows[-150:] if r[0] in selected and r[5] > 0}
+        refs = {r[0]:r for r in rows[-162:] if r[0] in selected and r[5] > 0}
         if refs:
             jobs[sym] = refs
+            distances[sym] = {r[0]:i for i,r in enumerate(reversed(rows[-162:])) if r[0] in refs}
     if len(jobs) < 4000:
         raise ValueError("Unusually small daily universe")
     expected = [sum(d in r for r in jobs.values()) for d in target]
@@ -276,7 +345,8 @@ def build(path, names, history, workers, vipdoc=None, repair=None):
         def task(s):
             if not pending[s]:
                 return s, {}, {}
-            return collect(s, pending[s], offset, vipdoc, len(target))
+            return collect(s, pending[s], min(distances[s][d] for d in pending[s]),
+                           vipdoc, len(target), distances[s])
         for i,(symbol, valid, errors) in enumerate(pool.map(task, sorted(jobs)), 1):
             sessions[symbol].update(valid)
             for day,(source, _) in sessions[symbol].items():
@@ -287,15 +357,20 @@ def build(path, names, history, workers, vipdoc=None, repair=None):
                 report[day]['failed'][symbol] = reason
             if i%250 == 0:
                 print(i,report[target[-1]]['sources'], flush=True)
-    Path("m5-quality.json").write_bytes(encode(report))
+    if recent is None:
+        Path("m5-quality.json").write_bytes(encode(report))
     for day,r in report.items():
         print(day,r['ready'],r['expected'],r['sources'],flush=True)
     if any(r["ready"] < .95 * r["expected"] for r in report.values()):
         raise ValueError("Minute input degraded. Keep the previous archive and retry.")
     if sum(r["ready"] for r in report.values()) <= prior_count:
         print("Previous pack retained: no additional verified sessions")
-        return
-    pack(Path(f"m5-{target[0].replace('-', '')}-{target[-1].replace('-', '')}.lm5"),target,sessions,expected)
+        return report
+    output = Path(f"m5-{target[0].replace('-', '')}-{target[-1].replace('-', '')}.lm5")
+    tmp = output.with_suffix(".tmp")
+    pack(tmp, target, sessions, expected)
+    tmp.replace(output)
+    return report
 
 
 if __name__ == "__main__":

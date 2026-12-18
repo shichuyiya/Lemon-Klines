@@ -7,8 +7,13 @@ on:
   schedule:
     - cron: '35 15 * * 1-5' # retry a delayed close
     - cron: '35 19 * * *' # extend the historical window
+    - cron: '17 21 * * *' # 05:17 Beijing, revisit holes inside published packs
   workflow_dispatch:
     inputs:
+      sweep:
+        type: boolean
+        default: false
+        description: '轮查已发布的分钟包，只补缺少的标的和日期'
       history:
         type: boolean
         default: false
@@ -23,6 +28,8 @@ jobs:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 85
+    env:
+      SWEEP: ${{ inputs.sweep || github.event.schedule == '17 21 * * *' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,7 +51,7 @@ jobs:
           names = [a["name"] for a in assets if re.fullmatch(r"m5-\d{8}-\d{8}-\d+-\d+\.lm5",a["name"])]
           open("published.txt","w").write("\n".join(names))
           current = [a for a in assets if a["name"] in names and a["name"][12:20]==raw["name"][8:16]]
-          if current and os.getenv("HISTORY") != "true":
+          if current and os.getenv("HISTORY") != "true" and os.getenv("SWEEP") != "true":
               open("repair.txt","w").write(max(current,key=lambda a:a["createdAt"])["name"])
           if raw:
               with open(os.environ["GITHUB_OUTPUT"],"a") as f: print("asset="+raw["name"],file=f)
@@ -55,6 +62,13 @@ jobs:
           if [[ -s repair.txt ]]; then
             gh release download kline-snapshot -p "$(cat repair.txt)" -O prior.lm5
           fi
+      - name: Restore minute rotation
+        if: env.SWEEP == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .minute-state
+          key: m5-rotation-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: m5-rotation-
       - name: Collect and reconcile 5-minute bars
         if: steps.base.outputs.asset != ''
         env:
@@ -62,12 +76,26 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: tdxdata==0.2.14
           python -m unittest discover -s scripts -p 'test_m5.py'
+          if [[ "$SWEEP" == true ]]; then exit 0; fi
           args=()
           if [[ -f prior.lm5 ]]; then args+=(--repair prior.lm5); fi
           if [[ "$HISTORY" == true ]]; then args+=(--history); fi
           python scripts/tdx_m5.py base.ksnap --published published.txt "${args[@]}"
+      - name: Recheck incomplete minute sessions
+        id: repair
+        if: env.SWEEP == 'true' && steps.base.outputs.asset != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/m5_repair.py
+      - name: Save minute rotation
+        if: always() && env.SWEEP == 'true' && hashFiles('.minute-state/checked.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .minute-state
+          key: m5-rotation-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Publish independent minute packs
-        if: steps.base.outputs.asset != ''
+        # Repair output is renamed atomically. Other verified ranges survive a failed download.
+        if: "!cancelled() && steps.base.outputs.asset != '' && (success() || steps.repair.outcome == 'failure')"
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
